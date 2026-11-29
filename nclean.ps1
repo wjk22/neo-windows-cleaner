@@ -1,0 +1,1412 @@
+<#
+.SYNOPSIS
+  nclean: see what temp files, caches and recycle bins take up on a Windows
+  machine, and purge what you select.
+
+.DESCRIPTION
+  Full screen, keyboard only. System folders first, then one line per user.
+  Arrows move and open, Space selects, v lists the files, a changes the age
+  filter, p purges the selection after one confirmation, Esc goes back.
+
+  Needs PowerShell 7, and administrator rights, which it asks for once.
+  User data (Documents, Desktop, Downloads, browser profiles) is never touched.
+
+.PARAMETER List
+  Print the overview as plain text and exit. Nothing is purged.
+
+.EXAMPLE
+  .\nclean.ps1
+#>
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+    [switch]$List,
+    [switch]$Elevated   # set by nclean itself when it restarts as administrator
+)
+
+$NcVersion = '0.1'
+
+# ============================================================================
+# Part 1: start. PowerShell 7 is required; administrator rights are asked for
+# once.
+# ============================================================================
+
+if (-not $IsWindows) {
+    Write-Host 'nclean is for Windows.'
+    exit 1
+}
+
+# Full screen needs a real console that understands VT; otherwise the overview is printed.
+$NcPlain = $List -or [Console]::IsOutputRedirected -or [Console]::IsInputRedirected -or -not $Host.UI.SupportsVirtualTerminal
+
+$NcIsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $NcIsAdmin) {
+    if ($Elevated -or $NcPlain) {
+        Write-Host 'nclean needs administrator rights. Start it from an elevated console.'
+        exit 1
+    }
+    try {
+        $line = '-NoLogo -NoProfile -ExecutionPolicy {0} -File "{1}" -Elevated' -f (Get-ExecutionPolicy), $PSCommandPath
+        Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $line
+        exit 0
+    } catch {
+        Write-Host 'nclean needs administrator rights, and the elevation was not granted.'
+        exit 1
+    }
+}
+
+# ============================================================================
+# Part 2: the rules. Every path, pattern, exclusion and age rule is here, so
+# this part can be carried over as it is (to the Go port, for one).
+#
+#   Kinds     how a place is walked
+#   System    the system lines, in screen order
+#   User      the folders summed up in a user's line, relative to the profile
+#   Protected where nclean never goes, whatever a line says
+#   Exchange  the extra line on a server with Exchange
+#
+# In a path, %NAME% is an environment variable and * stands for one folder
+# name. Links (junctions, symbolic links, cloud placeholders) are never
+# followed and never purged.
+# ============================================================================
+
+$NcRules = @{
+    # The a key: every file, older than a week, older than a month.
+    AgeFilters = @(0, 7, 30)
+
+    # Where someone may be working right now (logged-on users, the service
+    # accounts, the .tmp search, Exchange), files younger than this many days
+    # stay, whatever the age filter says.
+    FloorDays = 1
+
+    Kinds = @{
+        # everything below the folder; folders left empty are removed
+        All     = @{ Recurse = $true; Ext = $null; RemoveDirs = $true }
+        # the same, but the folders stay: a running program expects them
+        Cache   = @{ Recurse = $true; Ext = $null; RemoveDirs = $false }
+        # a user's recycle bin: age counts from when a file was thrown away
+        Recycle = @{ Recurse = $true; Ext = $null; RemoveDirs = $true; Recycle = $true; Keep = @('desktop.ini') }
+        Dumps   = @{ Recurse = $true; Ext = @('.dmp'); RemoveDirs = $false }
+        Tmp     = @{ Recurse = $true; Ext = @('.tmp'); RemoveDirs = $false }
+        TmpTop  = @{ Recurse = $false; Ext = @('.tmp'); RemoveDirs = $false }
+        # A folder that holds database files (Ese) is skipped whole.
+        ExLog   = @{ Recurse = $true; Ext = @('.log', '.blg', '.etl'); RemoveDirs = $false; Ese = @('.edb', '.chk', '.jrs') }
+        IisLog  = @{ Recurse = $true; Ext = @('.log'); RemoveDirs = $false; Ese = @('.edb', '.chk', '.jrs') }
+    }
+
+    System = @(
+        @{ Label = '%SystemDrive%\Temp'; Kind = 'All'; Paths = @('%SystemDrive%\Temp') }
+        @{ Label = '%SystemRoot%\Temp'; Kind = 'All'; Floor = $true; Paths = @('%SystemRoot%\Temp') }
+        @{ Label = '%SystemRoot%\SystemTemp'; Kind = 'All'; Floor = $true; Paths = @('%SystemRoot%\SystemTemp') }
+        @{ Label = 'Windows Update downloads'; Kind = 'All'; Paths = @('%SystemRoot%\SoftwareDistribution\Download') }
+        @{ Label = 'Windows error reports'; Kind = 'All'; Paths = @(
+                '%ProgramData%\Microsoft\Windows\WER\ReportArchive'
+                '%ProgramData%\Microsoft\Windows\WER\ReportQueue'
+                '%ProgramData%\Microsoft\Windows\WER\Temp') }
+        @{ Label = 'Crash dumps'; Parts = @(
+                @{ Kind = 'Dumps'; Paths = @('%SystemRoot%\Minidump', '%SystemRoot%\LiveKernelReports'); Files = @('%SystemRoot%\MEMORY.DMP') }
+                @{ Kind = 'All'; Paths = @(
+                        '%SystemRoot%\System32\config\systemprofile\AppData\Local\CrashDumps'
+                        '%SystemRoot%\ServiceProfiles\LocalService\AppData\Local\CrashDumps'
+                        '%SystemRoot%\ServiceProfiles\NetworkService\AppData\Local\CrashDumps') }) }
+        @{ Label = 'Service accounts'' temp'; Kind = 'All'; Floor = $true; Paths = @(
+                '%SystemRoot%\System32\config\systemprofile\AppData\Local\Temp'
+                '%SystemRoot%\ServiceProfiles\LocalService\AppData\Local\Temp'
+                '%SystemRoot%\ServiceProfiles\NetworkService\AppData\Local\Temp') }
+        # Found by searching. Never inside a user profile.
+        @{ Label = 'Stray .tmp files'; Floor = $true; Browse = $false; Parts = @(
+                @{ Kind = 'TmpTop'; Label = '%SystemDrive%\ (top level only)'; Paths = @('%SystemDrive%\') }
+                @{ Kind = 'Tmp'; Paths = @('%SystemRoot%'); Prune = @(
+                        '%SystemRoot%\WinSxS', '%SystemRoot%\Installer', '%SystemRoot%\servicing', '%SystemRoot%\assembly'
+                        '%SystemRoot%\SoftwareDistribution', '%SystemRoot%\Temp', '%SystemRoot%\SystemTemp', '%SystemRoot%\CSC'
+                        '%SystemRoot%\ServiceProfiles'
+                        '%SystemRoot%\System32\config', '%SystemRoot%\System32\DriverStore') }
+                @{ Kind = 'Tmp'; Paths = @('%ProgramData%'); Prune = @('%ProgramData%\Microsoft\Windows\WER') }) }
+    )
+
+    User = @(
+        @{ Label = 'Temp'; Kind = 'All'; Paths = @('AppData\Local\Temp') }
+        # Only IE and Low: Content.Outlook, Content.Word and Content.MSO hold
+        # attachments and drafts people are still working on.
+        @{ Label = 'Internet cache'; Kind = 'Cache'; Paths = @(
+                'AppData\Local\Microsoft\Windows\INetCache\IE'
+                'AppData\Local\Microsoft\Windows\INetCache\Low') }
+        # Of a browser profile, the cache folders and nothing else.
+        @{ Label = 'Edge cache'; Kind = 'Cache'; Paths = @(
+                'AppData\Local\Microsoft\Edge\User Data\*\Cache'
+                'AppData\Local\Microsoft\Edge\User Data\*\Code Cache'
+                'AppData\Local\Microsoft\Edge\User Data\*\GPUCache') }
+        @{ Label = 'Chrome cache'; Kind = 'Cache'; Paths = @(
+                'AppData\Local\Google\Chrome\User Data\*\Cache'
+                'AppData\Local\Google\Chrome\User Data\*\Code Cache'
+                'AppData\Local\Google\Chrome\User Data\*\GPUCache') }
+        @{ Label = 'Firefox cache'; Kind = 'Cache'; Paths = @('AppData\Local\Mozilla\Firefox\Profiles\*\cache2') }
+        @{ Label = 'Teams cache'; Kind = 'Cache'; Paths = @(
+                'AppData\Roaming\Microsoft\Teams\Cache'
+                'AppData\Roaming\Microsoft\Teams\Code Cache'
+                'AppData\Roaming\Microsoft\Teams\GPUCache'
+                'AppData\Roaming\Microsoft\Teams\tmp'
+                'AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\Cache'
+                'AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\Code Cache'
+                'AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\GPUCache') }
+        @{ Label = 'Error reports'; Kind = 'All'; Paths = @(
+                'AppData\Local\Microsoft\Windows\WER\ReportArchive'
+                'AppData\Local\Microsoft\Windows\WER\ReportQueue') }
+        @{ Label = 'Crash dumps'; Kind = 'All'; Paths = @('AppData\Local\CrashDumps') }
+        # <drive>:\$Recycle.Bin\<SID> on every fixed drive
+        @{ Label = 'Recycle bin'; Kind = 'Recycle'; Browse = $false; RecycleBin = $true }
+    )
+
+    Protected = @{
+        # Never entered, in any profile.
+        UserFolders = @('Desktop', 'Documents', 'Downloads', 'Pictures', 'Music', 'Videos', 'Favorites',
+            'Contacts', 'Links', 'Saved Games', 'Searches', 'OneDrive*')
+        # A line that takes everything below a folder may never sit on one of
+        # these, or above one. The profiles and their AppData folders are added.
+        Roots = @('%SystemRoot%', '%ProgramFiles%', '%ProgramFiles(x86)%', '%ProgramData%')
+    }
+
+    Exchange = @{
+        SetupKey   = 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup'   # value MsiInstallPath
+        LogFolder  = 'Logging'                                             # below the install path
+        IisConfig  = '%SystemRoot%\System32\inetsrv\config\applicationHost.config'
+        IisDefault = '%SystemDrive%\inetpub\logs\LogFiles'
+        # The databases and their transaction logs are found in Active
+        # Directory (where Get-MailboxDatabase reads EdbFilePath and
+        # LogFolderPath from). Their folders are never entered. If they cannot
+        # be found, there is no Exchange line.
+        DbFilter   = '(|(objectClass=msExchPrivateMDB)(objectClass=msExchPublicMDB))'
+        DbFile     = 'msExchEDBFile'
+        DbFolders  = @('msExchESEParamLogFilePath', 'msExchESEParamSystemPath')
+    }
+}
+
+# The ages a scan counts for, in days. Index 1 is the floor.
+$NcAges = [double[]](0, $NcRules.FloorDays, 7, 30)
+
+# ============================================================================
+# Part 3: the walk. The one place that decides which files count and which
+# files go. Scan counts, List names and Purge removes; all three walk the same
+# way and apply the same rules, so what the screen shows is what a purge takes.
+# It runs in background threads and gets everything it needs as parameters.
+# ============================================================================
+
+function Invoke-NcWalk {
+    param(
+        [string]$Path,          # a folder, or one file with -IsFile
+        [bool]$IsFile,
+        [hashtable]$Rule,       # one of the Kinds, plus Prune
+        [string]$Anchor,        # nothing between this folder and Path may be a link
+        [string]$Mode,          # Scan | List | Purge
+        [double]$MinAgeDays,    # List and Purge: only files at least this old
+        [double[]]$Ages,        # Scan: the ages to count for
+        [bool]$KeepRoot,        # Purge: the folder itself stays even when empty
+        [hashtable]$Guard,      # Above, Inside, Exclude (lists of paths) and Deny (a set)
+        [hashtable]$Out,        # the result, shared with the screen
+        [hashtable]$Ctl         # Cancel
+    )
+    $ci = [System.StringComparison]::OrdinalIgnoreCase
+    $within = { param($child, $parent) $child.Equals($parent, $ci) -or $child.StartsWith($parent + '\', $ci) }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+
+        # --- may this place be walked at all? ---
+        $refuse = $null
+        if ($Rule.Recurse -and -not $Rule.Ext -and -not $IsFile) {
+            if ($full.Length -le 3) { $refuse = 'a whole drive' }
+            foreach ($p in $Guard.Above) { if (& $within $p $full) { $refuse = 'it holds ' + $p } }
+        }
+        foreach ($p in $Guard.Inside) { if (& $within $full $p) { $refuse = 'user data' } }
+        foreach ($p in $Guard.Exclude) { if (& $within $full $p) { $refuse = 'a mail database' } }
+        if (-not $refuse) {
+            $stop = [System.IO.Path]::GetFullPath($Anchor).TrimEnd('\')
+            $probe = $full
+            while ($probe -and $probe.Length -gt $stop.Length) {
+                if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; break }
+                $probe = [System.IO.Path]::GetDirectoryName($probe)
+            }
+        }
+        if ($refuse) {
+            if ($Mode -eq 'Scan') { $Out.Error = 'left alone: ' + $refuse; $Out.State = 'done' }
+            else { [void]$Out.SkipList.Add('left alone, ' + $refuse + ': ' + $full) }
+            return
+        }
+
+        $now = [DateTime]::UtcNow
+        $buckets = 0
+        if ($Ages) { $buckets = $Ages.Length }
+        $num = [long[]]::new($buckets)
+        $byt = [long[]]::new($buckets)
+        $ext = $null
+        if ($Rule.Ext) { $ext = [System.Collections.Generic.HashSet[string]]::new([string[]]$Rule.Ext, [System.StringComparer]::OrdinalIgnoreCase) }
+        $opts = [System.IO.EnumerationOptions]::new()
+        $opts.RecurseSubdirectories = $false
+        $opts.IgnoreInaccessible = $false
+        $opts.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint   # links are neither followed nor purged
+        $deny = $Guard.Deny
+        $work = [System.Collections.Generic.Stack[object]]::new()
+        $emptied = [System.Collections.Generic.List[string]]::new()
+        $tick = 0
+        if ($IsFile) { $work.Push(@('', -1.0)) } else { $work.Push(@($full, -1.0)) }
+
+        while ($work.Count -gt 0) {
+            if ($Ctl.Cancel) { break }
+            $item = $work.Pop()
+            $dir = [string]$item[0]
+            $over = [double]$item[1]     # a recycle-bin age handed down from the top level, or -1
+            $atRoot = $false
+            if ($IsFile) {
+                $one = [System.IO.FileInfo]::new($full)
+                if (-not $one.Exists) { break }
+                $entries = @($one)
+                $siblings = $entries
+                if ($Rule.Ese) { $siblings = @($one.Directory.EnumerateFileSystemInfos('*', $opts)) }
+            } else {
+                $atRoot = $dir.Length -eq $full.Length
+                if (-not $atRoot) {
+                    # user data, a mail database, or a folder this line leaves out
+                    if ($deny.Contains($dir)) { continue }
+                    $pruned = $false
+                    if ($Rule.Prune) { foreach ($p in $Rule.Prune) { if ($dir.Equals($p, $ci)) { $pruned = $true; break } } }
+                    if ($pruned) { continue }
+                }
+                try { $entries = @([System.IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos('*', $opts)) }
+                catch [System.IO.DirectoryNotFoundException] { continue }
+                catch { $Out.Denied = [long]$Out.Denied + 1; continue }
+                $siblings = $entries
+            }
+
+            # A folder with database files in it is skipped whole, with everything below.
+            if ($Rule.Ese) {
+                $database = $false
+                foreach ($s in $siblings) { if ($Rule.Ese -contains $s.Extension) { $database = $true; break } }
+                if ($database) { $Out.Guarded = [long]$Out.Guarded + 1; continue }
+            }
+
+            # Recycle bin: $Ixxx holds when $Rxxx was thrown away; that is its age.
+            $born = $null
+            if ($Rule.Recycle -and $atRoot) {
+                $born = @{}
+                foreach ($s in $entries) {
+                    $n = $s.Name
+                    if ($n.Length -gt 2 -and $n.StartsWith('$I', $ci) -and ([int]$s.Attributes -band 16) -eq 0) {
+                        $born[$n.Substring(2)] = ($now - $s.CreationTimeUtc).TotalDays
+                    }
+                }
+            }
+
+            if ($Mode -eq 'Purge' -and $Rule.RemoveDirs -and -not $IsFile -and (-not $atRoot -or -not $KeepRoot)) { $emptied.Add($dir) }
+
+            foreach ($e in $entries) {
+                $o = $over
+                if ($born) {
+                    $n = $e.Name
+                    if ($n.Length -gt 2 -and ($n.StartsWith('$I', $ci) -or $n.StartsWith('$R', $ci))) {
+                        $b = $born[$n.Substring(2)]
+                        if ($null -ne $b) { $o = [double]$b }
+                    }
+                }
+                if (([int]$e.Attributes -band 16) -ne 0) {
+                    if ($Rule.Recurse) { $work.Push(@($e.FullName, $o)) }
+                    continue
+                }
+                if ($atRoot -and $Rule.Keep -and ($Rule.Keep -contains $e.Name)) { continue }
+                if ($ext -and -not $ext.Contains($e.Extension)) { continue }
+
+                # Age: the newer of written and created, so a file copied here today is young.
+                if ($o -ge 0) { $age = $o }
+                else {
+                    $stamp = $e.LastWriteTimeUtc
+                    if ($e.CreationTimeUtc -gt $stamp) { $stamp = $e.CreationTimeUtc }
+                    $age = ($now - $stamp).TotalDays
+                    if ($age -lt 0) { $age = 0 }
+                }
+                $len = $e.Length
+
+                if ($Mode -eq 'Scan') {
+                    for ($i = 0; $i -lt $buckets; $i++) {
+                        if ($age -ge $Ages[$i]) { $num[$i]++; $byt[$i] += $len } else { break }
+                    }
+                    $tick++
+                    if ($tick -ge 400) { $tick = 0; $Out.N = $num.Clone(); $Out.B = $byt.Clone() }
+                    continue
+                }
+                if ($age -lt $MinAgeDays) { continue }
+                if ($Mode -eq 'List') {
+                    $Out.Files = [long]$Out.Files + 1
+                    $Out.Size = [long]$Out.Size + $len
+                    if ($Out.Lines.Count -lt $Out.Cap) { [void]$Out.Lines.Add(@($len, $age, $e.FullName)) }
+                    continue
+                }
+
+                # --- Purge ---
+                $p = $e.FullName
+                $gone = $false
+                $why = $null
+                try {
+                    [System.IO.File]::Delete($p)
+                    $gone = $true
+                }
+                catch [System.IO.FileNotFoundException] { }
+                catch [System.IO.DirectoryNotFoundException] { }
+                catch [System.UnauthorizedAccessException] {
+                    $why = 'no access'
+                    if (([int]$e.Attributes -band 1) -ne 0) {
+                        # read-only is an attribute, not a lock: clear it and try once more
+                        try {
+                            [System.IO.File]::SetAttributes($p, [System.IO.FileAttributes]([int]$e.Attributes -band (-bnot 1)))
+                            try { [System.IO.File]::Delete($p); $gone = $true }
+                            catch { [System.IO.File]::SetAttributes($p, $e.Attributes) }
+                        } catch { }
+                    }
+                }
+                catch [System.IO.IOException] { $why = 'in use' }
+                catch { $why = 'failed' }
+                if ($gone) {
+                    $Out.Files = [long]$Out.Files + 1
+                    $Out.Size = [long]$Out.Size + $len
+                } elseif ($why) {
+                    $Out.Skipped = [long]$Out.Skipped + 1
+                    $Out.SkippedSize = [long]$Out.SkippedSize + $len
+                    if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add($why + ': ' + $p) }
+                }
+            }
+        }
+
+        # Folders the purge left empty go too, deepest first. Never recursive:
+        # a folder that still holds anything stays.
+        if ($Mode -eq 'Purge' -and $emptied.Count -gt 0 -and -not $Ctl.Cancel) {
+            foreach ($d in ($emptied | Sort-Object -Property Length -Descending)) {
+                try {
+                    if (-not $Rule.Recycle -and $MinAgeDays -gt 0 -and ($now - [System.IO.Directory]::GetCreationTimeUtc($d)).TotalDays -lt $MinAgeDays) { continue }
+                    [System.IO.Directory]::Delete($d, $false)
+                    $Out.Dirs = [long]$Out.Dirs + 1
+                } catch { }
+            }
+        }
+        if ($Mode -eq 'Scan') { $Out.N = $num; $Out.B = $byt; $Out.State = 'done' }
+    }
+    catch [System.IO.FileNotFoundException] { if ($Mode -eq 'Scan') { $Out.State = 'done' } }
+    catch [System.IO.DirectoryNotFoundException] { if ($Mode -eq 'Scan') { $Out.State = 'done' } }
+    catch {
+        if ($Mode -eq 'Scan') { $Out.Error = $_.Exception.Message; $Out.State = 'done' }
+        else { [void]$Out.SkipList.Add('failed: ' + $Path + ': ' + $_.Exception.Message) }
+    }
+}
+
+# ============================================================================
+# Part 4: the lines. Builds the tree the screen shows from the rules.
+# ============================================================================
+
+$S = @{
+    NextId = 0; Jobs = [System.Collections.Generic.List[object]]::new()
+    Sel = @{}; Partial = @{}; Age = 0; Msg = ''; MsgStyle = 'Hint'; Quit = $false
+    Prev = @(); W = 0; H = 0; Notes = @()
+    WalkSource = ${function:Invoke-NcWalk}.ToString()
+    Threads = [Math]::Max(2, [Math]::Min(8, [Environment]::ProcessorCount))
+    Inv = [System.Globalization.CultureInfo]::InvariantCulture
+}
+$S.ListOpts = [System.IO.EnumerationOptions]::new()
+$S.ListOpts.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint
+$S.ListOpts.IgnoreInaccessible = $true
+
+function Expand-NcPath([string]$Text) { [Environment]::ExpandEnvironmentVariables($Text) }
+
+function New-NcOut {
+    @{ State = 'wait'; N = [long[]]::new($NcAges.Length); B = [long[]]::new($NcAges.Length); Denied = 0L; Guarded = 0L; Error = $null }
+}
+
+function New-NcReport {
+    @{ State = 'wait'; Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Denied = 0L; Guarded = 0L; Cap = 100000
+        Lines = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+        SkipList = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new()) }
+}
+
+function New-NcNode {
+    param([string]$Kind, [string]$Label, [string]$Path, $Parent, [string]$Style = 'Text')
+    $S.NextId++
+    @{ Id = $S.NextId; Kind = $Kind; Label = $Label; Path = $Path; Parent = $Parent; Style = $Style
+        Rule = $null; Anchor = ''; Floor = $false; KeepRoot = $true; Browse = $true
+        Children = $null; Stat = $null; Mark = ''; Truncated = $false; AgeDays = 0.0 }
+}
+
+function Resolve-NcPaths([string]$Pattern) {
+    # Folders that match; * stands for one folder name, and links are not followed.
+    $root = [System.IO.Path]::GetPathRoot($Pattern)
+    $found = @($root)
+    foreach ($seg in $Pattern.Substring($root.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
+        $next = @()
+        foreach ($d in $found) {
+            if ($seg.Contains('*')) {
+                try {
+                    foreach ($x in [System.IO.Directory]::GetDirectories($d, $seg)) {
+                        if (([int][System.IO.File]::GetAttributes($x) -band 0x400) -eq 0) { $next += $x }
+                    }
+                } catch { }
+            } else {
+                $x = [System.IO.Path]::Combine($d, $seg)
+                if ([System.IO.Directory]::Exists($x)) { $next += $x }
+            }
+        }
+        $found = $next
+        if ($found.Count -eq 0) { break }
+    }
+    if ($found.Count -eq 1 -and $found[0] -eq $root -and -not [System.IO.Directory]::Exists($root)) { return @() }
+    return $found
+}
+
+function Get-NcTail([string]$Path) {
+    # the last two folder names: enough to tell the folders of one line apart
+    $parts = $Path.TrimEnd('\').Split('\')
+    if ($parts.Count -le 2) { return $Path }
+    return $parts[$parts.Count - 2] + '\' + $parts[$parts.Count - 1]
+}
+
+function Get-NcFileStat($Info) {
+    # the same age rule as the walk, for a file shown on its own line
+    $stamp = $Info.LastWriteTimeUtc
+    if ($Info.CreationTimeUtc -gt $stamp) { $stamp = $Info.CreationTimeUtc }
+    $age = [Math]::Max(0.0, ([DateTime]::UtcNow - $stamp).TotalDays)
+    $o = New-NcOut
+    for ($i = 0; $i -lt $NcAges.Length; $i++) { if ($age -ge $NcAges[$i]) { $o.N[$i] = 1; $o.B[$i] = $Info.Length } }
+    $o.State = 'done'
+    return @($o, $age)
+}
+
+function Get-NcWalk($Node, [string]$Mode, $Out) {
+    # the parameters of one walk for one line
+    if ($null -eq $Out) { $Out = $Node.Stat }
+    @{ Path = $Node.Path; IsFile = ($Node.Kind -eq 'File'); Rule = $Node.Rule; Anchor = $Node.Anchor; Mode = $Mode
+        MinAgeDays = $NcAges[(Get-NcAgeIndex $Node)]; Ages = $NcAges; KeepRoot = $Node.KeepRoot
+        Guard = $S.Guard; Out = $Out; Ctl = $S.Ctl }
+}
+
+function Start-NcWork([object[]]$Batches, [object[]]$Outs) {
+    # Each batch is walked in order on its own thread; the batches run side by side.
+    if (-not $Batches -or $Batches.Count -eq 0) { return }
+    $source = $S.WalkSource
+    $job = $Batches | ForEach-Object -ThrottleLimit $S.Threads -AsJob -Parallel {
+        ${function:Invoke-NcWalk} = $using:source
+        foreach ($walk in $_) { Invoke-NcWalk @walk }
+    }
+    $S.Jobs.Add(@{ Job = $job; Outs = $Outs })
+    return $job
+}
+
+function Update-NcJobs {
+    # true while anything is still being counted
+    for ($i = $S.Jobs.Count - 1; $i -ge 0; $i--) {
+        $j = $S.Jobs[$i]
+        if ($j.Job.State -eq 'Running' -or $j.Job.State -eq 'NotStarted') { continue }
+        foreach ($o in $j.Outs) {
+            if ($o.State -ne 'done') {
+                if ($o.ContainsKey('Error') -and -not $o.Error -and $j.Job.State -ne 'Completed') { $o.Error = 'not counted' }
+                $o.State = 'done'
+            }
+        }
+        Remove-Job -Job $j.Job -Force -ErrorAction SilentlyContinue
+        $S.Jobs.RemoveAt($i)
+    }
+    return $S.Jobs.Count -gt 0
+}
+
+function Get-NcProfiles {
+    # the user profiles of this machine, with who is logged on
+    $loaded = @{}
+    foreach ($k in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { $loaded[$k] = $true }
+    $session = @{}
+    try {
+        $names = @{}
+        foreach ($p in Get-Process -IncludeUserName -ErrorAction SilentlyContinue) {
+            if ($p.SessionId -gt 0 -and $p.UserName) { $names[$p.UserName] = $true }
+        }
+        foreach ($n in $names.Keys) {
+            try { $session[([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value] = $true } catch { }
+        }
+    } catch { }
+    $list = @()
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    foreach ($k in Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue) {
+        $sid = $k.PSChildName
+        if ($sid -notmatch '^S-1-(5-21|12-1)(-\d+)+$') { continue }
+        $dir = [string](Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).ProfileImagePath
+        if (-not $dir -or -not [System.IO.Directory]::Exists($dir)) { continue }
+        $dir = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
+        $name = Get-NcAccount $sid
+        if (-not $name) { $name = (Split-Path -Leaf $dir) + ' (account gone)' }
+        $mark = ''
+        if ($session[$sid]) { $mark = 'logged on' } elseif ($loaded[$sid]) { $mark = 'profile in use' }
+        $list += @{ Sid = $sid; Dir = $dir; Name = $name; Mark = $mark }
+    }
+    return $list | Sort-Object { $_.Name }
+}
+
+function Get-NcAccount([string]$Sid) {
+    try {
+        $name = ([Security.Principal.SecurityIdentifier]$Sid).Translate([Security.Principal.NTAccount]).Value
+        $local = $env:COMPUTERNAME + '\'
+        if ($name.StartsWith($local, [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($local.Length) }
+        return $name
+    } catch { return $null }
+}
+
+function Get-NcExchange {
+    # $null without Exchange; otherwise Known says whether the databases were found
+    $setup = Get-ItemProperty -LiteralPath $NcRules.Exchange.SetupKey -ErrorAction SilentlyContinue
+    if (-not $setup -or -not $setup.MsiInstallPath) { return $null }
+    $x = @{ Known = $false; Logging = [System.IO.Path]::Combine(([string]$setup.MsiInstallPath).TrimEnd('\'), $NcRules.Exchange.LogFolder)
+        Databases = @(); Iis = @() }
+    try {
+        $config = [string]([adsi]'LDAP://RootDSE').configurationNamingContext
+        if ($config) {
+            $searcher = [System.DirectoryServices.DirectorySearcher]::new([adsi]('LDAP://CN=Microsoft Exchange,CN=Services,' + $config))
+            $searcher.Filter = $NcRules.Exchange.DbFilter
+            $searcher.PageSize = 500
+            foreach ($a in @($NcRules.Exchange.DbFile) + $NcRules.Exchange.DbFolders) { [void]$searcher.PropertiesToLoad.Add($a) }
+            $folders = @{}
+            $count = 0
+            foreach ($hit in $searcher.FindAll()) {
+                $edb = [string]($hit.Properties[$NcRules.Exchange.DbFile.ToLowerInvariant()] | Select-Object -First 1)
+                if (-not $edb) { continue }
+                $count++
+                $folders[[System.IO.Path]::GetDirectoryName($edb).TrimEnd('\')] = $true
+                foreach ($a in $NcRules.Exchange.DbFolders) {
+                    $f = [string]($hit.Properties[$a.ToLowerInvariant()] | Select-Object -First 1)
+                    if ($f) { $folders[$f.TrimEnd('\')] = $true }
+                }
+            }
+            # No database found is not the same as no database: only a list we could read counts.
+            if ($count -gt 0) { $x.Known = $true; $x.Databases = @($folders.Keys) }
+        }
+    } catch { }
+    $dirs = @{}
+    try {
+        $xml = [xml](Get-Content -LiteralPath (Expand-NcPath $NcRules.Exchange.IisConfig) -Raw -ErrorAction Stop)
+        $sites = $xml.configuration.'system.applicationHost'.sites
+        $default = [string]$sites.siteDefaults.logFile.directory
+        if (-not $default) { $default = $NcRules.Exchange.IisDefault }
+        foreach ($site in @($sites.site)) {
+            $d = [string]$site.logFile.directory
+            if (-not $d) { $d = $default }
+            $dirs[(Expand-NcPath $d).TrimEnd('\')] = $true
+        }
+    } catch { }
+    if ($dirs.Count -eq 0) { $dirs[(Expand-NcPath $NcRules.Exchange.IisDefault).TrimEnd('\')] = $true }
+    $x.Iis = @($dirs.Keys | Where-Object { [System.IO.Directory]::Exists($_) } | Sort-Object)
+    return $x
+}
+
+function Add-NcDir($List, $Parent, [string]$Label, [string]$Path, [hashtable]$Rule, [string]$Anchor, [bool]$Floor, [bool]$Browse, [string]$Style) {
+    $n = New-NcNode -Kind 'Dir' -Label $Label -Path $Path -Parent $Parent -Style $Style
+    $n.Rule = $Rule; $n.Anchor = $Anchor; $n.Floor = $Floor; $n.Browse = $Browse; $n.Stat = New-NcOut
+    $List.Add($n)
+    return $n
+}
+
+function Add-NcLine($List, $Parent, [hashtable]$Entry, [string]$Base, [string]$Anchor, [bool]$Floor, [string]$Style, [string[]]$Patterns) {
+    # One entry of the rules becomes one line: a folder, or a group of folders.
+    $parts = @($Entry)
+    if ($Entry.Parts) { $parts = @($Entry.Parts) }
+    $stay = $Floor -or [bool]$Entry.Floor
+    $browse = $true
+    if ($Entry.ContainsKey('Browse')) { $browse = [bool]$Entry.Browse }
+    $made = [System.Collections.Generic.List[object]]::new()
+    foreach ($part in $parts) {
+        $rule = $NcRules.Kinds[$part.Kind].Clone()
+        if ($part.Prune) { $rule.Prune = @($part.Prune | ForEach-Object { (Expand-NcPath $_).TrimEnd('\') }) }
+        $specs = @($part.Paths)
+        if ($Patterns) { $specs = $Patterns }
+        foreach ($spec in $specs) {
+            if (-not $spec) { continue }
+            $pattern = Expand-NcPath $spec
+            if ($Base) { $pattern = [System.IO.Path]::Combine($Base, $spec) }
+            foreach ($p in @(Resolve-NcPaths $pattern)) {
+                $linkStop = $Anchor
+                if (-not $linkStop) { $linkStop = [System.IO.Path]::GetDirectoryName($p); if (-not $linkStop) { $linkStop = $p } }
+                $label = Get-NcTail $p
+                if ($Entry.Parts -and $part.Label) { $label = Expand-NcPath $part.Label }
+                [void](Add-NcDir $made $null $label $p $rule $linkStop $stay $browse 'Text')
+            }
+        }
+        foreach ($spec in @($part.Files)) {
+            if (-not $spec) { continue }
+            $info = [System.IO.FileInfo]::new((Expand-NcPath $spec))
+            if (-not $info.Exists -or ([int]$info.Attributes -band 0x400) -ne 0) { continue }
+            $n = New-NcNode -Kind 'File' -Label $info.Name -Path $info.FullName -Parent $null
+            $n.Rule = @{ Recurse = $false; Ext = $null }; $n.Anchor = $info.DirectoryName; $n.Floor = $stay
+            $stat = Get-NcFileStat $info
+            $n.Stat = $stat[0]; $n.AgeDays = $stat[1]
+            $made.Add($n)
+        }
+    }
+    if ($made.Count -eq 0) { return $null }
+    $label = Expand-NcPath $Entry.Label
+    if ($made.Count -eq 1 -and -not $Entry.Parts) {
+        $line = $made[0]
+        $line.Label = $label
+    } else {
+        $line = New-NcNode -Kind 'Group' -Label $label -Path '' -Parent $Parent
+        $line.Floor = $stay
+        $line.Children = $made
+        foreach ($m in $made) { $m.Parent = $line }
+    }
+    $line.Parent = $Parent
+    $line.Style = $Style
+    $List.Add($line)
+    return $line
+}
+
+function Get-NcLeaves($Node, $Into) {
+    # the folders and files a line stands for
+    if ($Node.Kind -eq 'Group') { foreach ($c in $Node.Children) { Get-NcLeaves $c $Into } }
+    else { $Into.Add($Node) }
+}
+
+function Build-NcTree {
+    $S.Ctl = @{ Cancel = $false }
+    $S.Notes = @()
+    $profiles = @(Get-NcProfiles)
+    $exchange = Get-NcExchange
+
+    # --- where nclean never goes ---
+    $above = [System.Collections.Generic.List[string]]::new()
+    $inside = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $NcRules.Protected.Roots) { $x = Expand-NcPath $p; if ($x -and -not $x.Contains('%')) { $above.Add($x.TrimEnd('\')) } }
+    $profileList = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue
+    $homes = @($profiles | ForEach-Object { $_.Dir })
+    foreach ($extra in @($profileList.ProfilesDirectory)) { if ($extra) { $above.Add((Expand-NcPath $extra).TrimEnd('\')) } }
+    foreach ($extra in @($profileList.Default, $profileList.Public, $env:PUBLIC)) {
+        if ($extra) { $inside.Add((Expand-NcPath $extra).TrimEnd('\')) }
+    }
+    foreach ($h in $homes) {
+        foreach ($sub in @('', '\AppData', '\AppData\Local', '\AppData\LocalLow', '\AppData\Roaming')) { $above.Add($h + $sub) }
+        foreach ($name in $NcRules.Protected.UserFolders) {
+            if ($name.Contains('*')) {
+                try { foreach ($d in [System.IO.Directory]::GetDirectories($h, $name)) { $inside.Add($d) } } catch { }
+            } else { $inside.Add($h + '\' + $name) }
+        }
+    }
+    $exclude = @()
+    if ($exchange -and $exchange.Known) { $exclude = @($exchange.Databases) }
+    $deny = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $inside) { [void]$deny.Add($p) }
+    foreach ($p in $exclude) { [void]$deny.Add($p) }
+    $S.Guard = @{ Above = $above.ToArray(); Inside = $inside.ToArray(); Exclude = $exclude; Deny = $deny }
+
+    $root = New-NcNode -Kind 'Group' -Label $env:COMPUTERNAME -Path '' -Parent $null
+    $top = [System.Collections.Generic.List[object]]::new()
+    $root.Children = $top
+
+    # --- system lines ---
+    foreach ($entry in $NcRules.System) { [void](Add-NcLine $top $root $entry '' '' $false 'Sys' $null) }
+
+    if ($exchange) {
+        if (-not $exchange.Known) {
+            $S.Notes += 'Exchange is installed, but its databases could not be read from Active Directory: no Exchange line.'
+        } else {
+            $line = New-NcNode -Kind 'Group' -Label 'Exchange logs' -Path '' -Parent $root -Style 'Sys'
+            $line.Floor = $true
+            $kids = [System.Collections.Generic.List[object]]::new()
+            $line.Children = $kids
+            foreach ($d in $exchange.Iis) {
+                [void](Add-NcDir $kids $line ('IIS logs  ' + $d) $d $NcRules.Kinds.IisLog.Clone() ([System.IO.Path]::GetDirectoryName($d)) $true $true 'Text')
+            }
+            foreach ($d in @(Resolve-NcPaths ($exchange.Logging + '\*')) | Sort-Object) {
+                [void](Add-NcDir $kids $line ([System.IO.Path]::GetFileName($d)) $d $NcRules.Kinds.ExLog.Clone() $exchange.Logging $true $true 'Text')
+            }
+            if ($kids.Count -gt 0) { $top.Add($line) }
+        }
+    }
+
+    # --- recycle bins, by SID, on every fixed drive ---
+    $bins = @{}
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed -or -not $drive.IsReady) { continue }
+        $bin = $drive.Name + '$Recycle.Bin'
+        try {
+            foreach ($d in [System.IO.Directory]::GetDirectories($bin)) {
+                $sid = [System.IO.Path]::GetFileName($d)
+                if (-not $bins.ContainsKey($sid)) { $bins[$sid] = @() }
+                $bins[$sid] += $d
+            }
+        } catch { }
+    }
+
+    # --- one line per user ---
+    foreach ($p in $profiles) {
+        $user = New-NcNode -Kind 'Group' -Label $p.Name -Path $p.Dir -Parent $root -Style 'User'
+        $user.Mark = $p.Mark
+        $user.Floor = [bool]$p.Mark
+        $kids = [System.Collections.Generic.List[object]]::new()
+        $user.Children = $kids
+        foreach ($entry in $NcRules.User) {
+            if ($entry.RecycleBin) {
+                $mine = @($bins[$p.Sid])
+                $bins.Remove($p.Sid)
+                foreach ($b in $mine) {
+                    if (-not $b) { continue }
+                    $label = $entry.Label
+                    if ($mine.Count -gt 1) { $label = $entry.Label + ' ' + $b.Substring(0, 2) }
+                    [void](Add-NcDir $kids $user $label $b $NcRules.Kinds.Recycle.Clone() ([System.IO.Path]::GetDirectoryName($b)) $user.Floor $false 'Text')
+                }
+            } else {
+                [void](Add-NcLine $kids $user $entry $p.Dir $p.Dir $user.Floor 'Text' $null)
+            }
+        }
+        $top.Add($user)
+    }
+
+    # --- recycle bins nobody's profile claims ---
+    if ($bins.Count -gt 0) {
+        $line = New-NcNode -Kind 'Group' -Label 'Recycle bins without a profile' -Path '' -Parent $root -Style 'Sys'
+        $kids = [System.Collections.Generic.List[object]]::new()
+        $line.Children = $kids
+        foreach ($sid in ($bins.Keys | Sort-Object)) {
+            $name = Get-NcAccount $sid
+            if (-not $name) { $name = $sid }
+            foreach ($b in $bins[$sid]) {
+                [void](Add-NcDir $kids $line ($name + '  ' + $b.Substring(0, 2)) $b $NcRules.Kinds.Recycle.Clone() ([System.IO.Path]::GetDirectoryName($b)) $false $false 'Text')
+            }
+        }
+        $top.Add($line)
+    }
+
+    # --- count: the system folders each on their own, the profiles side by side ---
+    $batches = [System.Collections.Generic.List[object]]::new()
+    $outs = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in $top) {
+        $leaves = [System.Collections.Generic.List[object]]::new()
+        Get-NcLeaves $line $leaves
+        $walks = @(foreach ($n in $leaves) { if ($n.Kind -eq 'Dir') { $outs.Add($n.Stat); Get-NcWalk $n 'Scan' $null } })
+        if ($walks.Count -eq 0) { continue }
+        if ($line.Style -eq 'User') { $batches.Add($walks) } else { foreach ($w in $walks) { $batches.Add(@($w)) } }
+    }
+    [void](Start-NcWork $batches.ToArray() $outs.ToArray())
+    $S.Root = $root
+    $S.Sel = @{}; $S.Partial = @{}
+    $S.Path = [System.Collections.Generic.List[object]]::new()
+    $S.Path.Add(@{ Node = $root; Cursor = 0; Top = 0 })
+}
+
+function Read-NcChildren($Node) {
+    # what is in a folder, one level down; the folders get counted in the background
+    $kids = [System.Collections.Generic.List[object]]::new()
+    $Node.Children = $kids
+    if ($Node.Stat.Error) { return }
+    $rule = $Node.Rule
+    try { $entries = [object[]]@([System.IO.DirectoryInfo]::new($Node.Path).EnumerateFileSystemInfos('*', $S.ListOpts)) }
+    catch { return }
+    if ($rule.Ese) { foreach ($e in $entries) { if ($rule.Ese -contains $e.Extension) { return } } }
+    $names = [string[]]@(foreach ($e in $entries) { $e.Name })
+    [Array]::Sort($names, $entries, [System.StringComparer]::OrdinalIgnoreCase)
+    $limit = 5000
+    $walks = [System.Collections.Generic.List[object]]::new()
+    $outs = [System.Collections.Generic.List[object]]::new()
+    if ($rule.Recurse) {
+        foreach ($e in $entries) {
+            if (([int]$e.Attributes -band 16) -eq 0) { continue }
+            if ($S.Guard.Deny.Contains($e.FullName)) { continue }
+            if ($rule.Prune -and ($rule.Prune -contains $e.FullName)) { continue }
+            if ($kids.Count -ge $limit) { $Node.Truncated = $true; break }
+            $c = Add-NcDir $kids $Node ($e.Name + '\') $e.FullName $rule $Node.Anchor $Node.Floor $true 'Text'
+            $c.KeepRoot = $false
+            $outs.Add($c.Stat)
+            $walks.Add((Get-NcWalk $c 'Scan' $null))
+        }
+    }
+    foreach ($e in $entries) {
+        if (([int]$e.Attributes -band 16) -ne 0) { continue }
+        if ($rule.Keep -and ($rule.Keep -contains $e.Name)) { continue }
+        if ($rule.Ext -and ($rule.Ext -notcontains $e.Extension)) { continue }
+        if ($kids.Count -ge $limit) { $Node.Truncated = $true; break }
+        $c = New-NcNode -Kind 'File' -Label $e.Name -Path $e.FullName -Parent $Node -Style 'Dim'
+        $c.Rule = $rule; $c.Anchor = $Node.Anchor; $c.Floor = $Node.Floor; $c.KeepRoot = $false
+        $stat = Get-NcFileStat $e
+        $c.Stat = $stat[0]; $c.AgeDays = $stat[1]
+        $kids.Add($c)
+    }
+    if ($walks.Count -gt 0) {
+        $batches = [System.Collections.Generic.List[object]]::new()
+        $size = [Math]::Max(1, [Math]::Ceiling($walks.Count / $S.Threads))
+        for ($i = 0; $i -lt $walks.Count; $i += $size) { $batches.Add($walks.GetRange($i, [Math]::Min($size, $walks.Count - $i)).ToArray()) }
+        [void](Start-NcWork $batches.ToArray() $outs.ToArray())
+    }
+}
+
+# ============================================================================
+# Part 5: numbers and selection.
+# ============================================================================
+
+function Get-NcAgeIndex($Node) {
+    # which of $NcAges holds for this line: the age filter, and never below the floor
+    $i = [Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age])
+    if ($Node.Floor -and $i -lt 1) { $i = 1 }
+    return $i
+}
+
+function Get-NcSum($Node) {
+    # files, bytes, still counting
+    if ($Node.Kind -eq 'Group') {
+        $f = 0L; $b = 0L; $busy = $false
+        foreach ($c in $Node.Children) { $r = Get-NcSum $c; $f += $r[0]; $b += $r[1]; if ($r[2]) { $busy = $true } }
+        return @($f, $b, $busy)
+    }
+    $i = Get-NcAgeIndex $Node
+    $o = $Node.Stat
+    return @([long]$o.N[$i], [long]$o.B[$i], ($o.State -ne 'done'))
+}
+
+function Get-NcSelected {
+    $f = 0L; $b = 0L; $busy = $false
+    foreach ($n in $S.Sel.Values) { $r = Get-NcSum $n; $f += $r[0]; $b += $r[1]; if ($r[2]) { $busy = $true } }
+    return @($f, $b, $busy)
+}
+
+function Get-NcSelectedAbove($Node) {
+    $p = $Node
+    while ($p) { if ($S.Sel.ContainsKey($p.Id)) { return $p }; $p = $p.Parent }
+    return $null
+}
+
+function Update-NcPartial {
+    $S.Partial = @{}
+    foreach ($n in $S.Sel.Values) { $p = $n.Parent; while ($p) { $S.Partial[$p.Id] = $true; $p = $p.Parent } }
+}
+
+function Switch-NcSelect($Node) {
+    $holder = Get-NcSelectedAbove $Node
+    if ($holder) {
+        if ($holder.Id -eq $Node.Id) { $S.Sel.Remove($Node.Id) }
+        else {
+            # one line taken out of a selected parent: the parent's other lines stay selected
+            $steps = @()
+            $p = $Node
+            while ($p.Id -ne $holder.Id) { $steps = @($p) + $steps; $p = $p.Parent }
+            foreach ($step in $steps) {
+                if ($step.Parent.Truncated) { Set-NcMsg 'too many entries here to take one out; deselect the folder above instead' 'Err'; return }
+            }
+            $S.Sel.Remove($holder.Id)
+            foreach ($step in $steps) { foreach ($c in $step.Parent.Children) { if ($c.Id -ne $step.Id) { $S.Sel[$c.Id] = $c } } }
+        }
+    } else {
+        # the line covers whatever was selected below it
+        foreach ($k in @($S.Sel.Keys)) {
+            $p = $S.Sel[$k].Parent
+            while ($p) { if ($p.Id -eq $Node.Id) { $S.Sel.Remove($k); break }; $p = $p.Parent }
+        }
+        $S.Sel[$Node.Id] = $Node
+    }
+    Update-NcPartial
+}
+
+# ============================================================================
+# Part 6: the screen.
+# ============================================================================
+
+$G = @{
+    Sel = [string][char]0x25A0; Part = [string][char]0x25A1; Dot = [string][char]0x25CF; Sep = [string][char]0x203A
+    Ell = [string][char]0x2026; Rule = [string][char]0x2500; Up = [string][char]0x2191; Down = [string][char]0x2193
+    Right = [string][char]0x2192; Left = [string][char]0x2190; Esc = [string][char]27
+}
+
+function Get-NcStyles {
+    # wjk-classic, as in dotfiles-public; plain ANSI without truecolour; NO_COLOR means no colour at all
+    $mode = 'true'
+    if ($env:NO_COLOR) { $mode = 'none' }
+    elseif ($env:COLORTERM -match 'truecolor|24bit' -or $env:WT_SESSION) { $mode = 'true' }
+    elseif ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or [Environment]::OSVersion.Version.Build -lt 15063) { $mode = 'ansi' }
+    switch ($mode) {
+        'true' {
+            return @{ Sys = '1;38;2;113;213;213'; User = '1;38;2;216;216;216'; Gold = '38;2;230;196;90'; Dim = '38;2;192;192;192'
+                Sel = '38;2;128;201;154'; Err = '38;2;205;124;112'; Text = '38;2;216;216;216'; Hint = '2;38;2;192;192;192' }
+        }
+        'ansi' {
+            return @{ Sys = '1;36'; User = '1;37'; Gold = '33'; Dim = '37'; Sel = '32'; Err = '31'; Text = ''; Hint = '2' }
+        }
+    }
+    return @{ Sys = '1'; User = '1'; Gold = ''; Dim = ''; Sel = ''; Err = '1'; Text = ''; Hint = '2' }
+}
+
+function Format-NcSize([long]$Bytes) {
+    if ($Bytes -lt 1024) { return ('{0} B' -f $Bytes) }
+    if ($Bytes -lt 1MB) { return ($Bytes / 1KB).ToString('N0', $S.Inv) + ' KB' }
+    if ($Bytes -lt 1GB) { return ($Bytes / 1MB).ToString('N1', $S.Inv) + ' MB' }
+    if ($Bytes -lt 1TB) { return ($Bytes / 1GB).ToString('N2', $S.Inv) + ' GB' }
+    return ($Bytes / 1TB).ToString('N2', $S.Inv) + ' TB'
+}
+
+function Format-NcCount([long]$Number) { $Number.ToString('N0', $S.Inv) }
+
+function Format-NcMany([long]$Number, [string]$Word) {
+    # 1 file, 2 files
+    if ($Number -eq 1) { return '1 ' + $Word }
+    return (Format-NcCount $Number) + ' ' + $Word + 's'
+}
+
+function Format-NcAge([double]$Days) {
+    if ($Days -lt 1) { return ('{0}h' -f [int][Math]::Floor($Days * 24)) }
+    return ('{0}d' -f [int][Math]::Floor($Days))
+}
+
+function Get-NcAgeText([int]$Index) {
+    switch ([int]$NcAges[$Index]) {
+        0 { return 'every file' }
+        1 { return 'older than a day' }
+        7 { return 'older than a week' }
+        30 { return 'older than a month' }
+    }
+    return ('older than {0} days' -f $NcAges[$Index])
+}
+
+function Get-NcFit([string]$Text, [int]$Width, [switch]$Right, [switch]$Tail) {
+    if ($Width -le 0) { return '' }
+    if ($Text.Length -gt $Width) {
+        if ($Width -eq 1) { $Text = $G.Ell }
+        elseif ($Tail) { $Text = $G.Ell + $Text.Substring($Text.Length - $Width + 1) }
+        else { $Text = $Text.Substring(0, $Width - 1) + $G.Ell }
+    }
+    if ($Right) { return $Text.PadLeft($Width) }
+    return $Text.PadRight($Width)
+}
+
+function Format-NcLine([object[]]$Segs, [string]$Bar) {
+    # Segs is text, style, text, style ... ; the result is exactly as wide as the screen.
+    $width = $S.W
+    $sb = [System.Text.StringBuilder]::new()
+    $left = $width
+    for ($i = 0; $i -lt $Segs.Count -and $left -gt 0; $i += 2) {
+        $t = [string]$Segs[$i]
+        if ($t.Length -gt $left) { $t = $t.Substring(0, $left) }
+        $left -= $t.Length
+        $sgr = $S.C[[string]$Segs[$i + 1]]
+        if ($Bar -or -not $sgr) { [void]$sb.Append($t) }
+        else { [void]$sb.Append($G.Esc).Append('[').Append($sgr).Append('m').Append($t).Append($G.Esc).Append('[0m') }
+    }
+    if ($Bar) {
+        $sgr = '7'
+        if ($S.C[$Bar]) { $sgr = '7;' + $S.C[$Bar] }
+        return $G.Esc + '[' + $sgr + 'm' + $sb.ToString().PadRight($width) + $G.Esc + '[0m'
+    }
+    if ($left -gt 0) { [void]$sb.Append(' ', $left) }
+    return $sb.ToString()
+}
+
+function Join-NcSides([object[]]$LeftSegs, [object[]]$RightSegs) {
+    # left part, right part, and the gap between them
+    $l = 0; for ($i = 0; $i -lt $LeftSegs.Count; $i += 2) { $l += ([string]$LeftSegs[$i]).Length }
+    $r = 0; for ($i = 0; $i -lt $RightSegs.Count; $i += 2) { $r += ([string]$RightSegs[$i]).Length }
+    $gap = $S.W - $l - $r
+    if ($gap -lt 1) { return Format-NcLine $LeftSegs '' }
+    return Format-NcLine ($LeftSegs + @((' ' * $gap), 'Text') + $RightSegs) ''
+}
+
+function Write-NcFrame([string[]]$Lines) {
+    $sb = [System.Text.StringBuilder]::new()
+    $all = $S.Prev.Count -ne $Lines.Count
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($all -or $S.Prev[$i] -cne $Lines[$i]) { [void]$sb.Append($G.Esc).Append('[').Append($i + 1).Append(';1H').Append($Lines[$i]) }
+    }
+    if ($sb.Length -gt 0) { [Console]::Out.Write($sb.ToString()) }
+    $S.Prev = $Lines
+}
+
+function Complete-NcFrame($Lines, [object[]]$MsgSegs, [string]$Help) {
+    # fill up to the two bottom lines: message, keys
+    $blank = ' ' * $S.W
+    while ($Lines.Count -lt $S.H - 2) { $Lines.Add($blank) }
+    while ($Lines.Count -gt $S.H - 2) { $Lines.RemoveAt($Lines.Count - 1) }
+    $Lines.Add((Format-NcLine $MsgSegs ''))
+    $Lines.Add((Format-NcLine @((' ' + $Help), 'Hint') ''))
+    Write-NcFrame $Lines.ToArray()
+}
+
+function Test-NcResize {
+    $w = [Math]::Max(20, [Console]::WindowWidth)
+    $h = [Math]::Max(8, [Console]::WindowHeight)
+    if ($w -eq $S.W -and $h -eq $S.H) { return $false }
+    $S.W = $w; $S.H = $h; $S.Prev = @()
+    [Console]::Out.Write($G.Esc + '[2J')
+    return $true
+}
+
+function Set-NcMsg([string]$Text, [string]$Style = 'Hint') { $S.Msg = $Text; $S.MsgStyle = $Style }
+
+function Get-NcStatusBar([string]$What) {
+    $left = @(' nclean', 'Sys', (' ' + $NcVersion), 'Hint', ('   ' + $env:COMPUTERNAME), 'Text')
+    if ($What) { $left += @(('   ' + $What), 'Dim') }
+    $tot = Get-NcSelected
+    if ($S.Sel.Count -eq 0) { $right = @('nothing selected', 'Hint') }
+    else {
+        $more = ''
+        if ($tot[2]) { $more = $G.Ell }
+        $right = @(('{0} selected  {1} in {2}{3}' -f $G.Sel, (Format-NcSize $tot[1]), (Format-NcMany $tot[0] 'file'), $more), 'Sel')
+    }
+    $filter = [Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age])
+    $style = 'Gold'
+    if ($S.Age -eq 0) { $style = 'Dim' }
+    $right += @(('    age: ' + (Get-NcAgeText $filter) + ' '), $style)
+    return Join-NcSides $left $right
+}
+
+function Get-NcCrumbs {
+    $names = @(foreach ($lvl in $S.Path) { $lvl.Node.Label.TrimEnd('\') })
+    return ($names -join (' ' + $G.Sep + ' '))
+}
+
+function Show-NcMain([bool]$Busy) {
+    $lvl = $S.Path[$S.Path.Count - 1]
+    $items = $lvl.Node.Children
+    $body = [Math]::Max(1, $S.H - 6)
+    $lvl.Cursor = [Math]::Max(0, [Math]::Min($lvl.Cursor, $items.Count - 1))
+    if ($lvl.Cursor -lt $lvl.Top) { $lvl.Top = $lvl.Cursor }
+    elseif ($lvl.Cursor -ge $lvl.Top + $body) { $lvl.Top = $lvl.Cursor - $body + 1 }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add((Get-NcStatusBar ''))
+    $crumb = @((' ' + (Get-NcCrumbs)), 'Text')
+    if ($lvl.Node.Path) { $crumb += @(('   ' + $lvl.Node.Path), 'Dim') }
+    $state = @('', 'Text')
+    if ($Busy) { $state = @(('counting' + $G.Ell + ' '), 'Gold') }
+    $lines.Add((Join-NcSides $crumb $state))
+    $lines.Add((Format-NcLine @(($G.Rule * $S.W), 'Hint') ''))
+
+    $nameW = [Math]::Max(16, [Math]::Min(44, $S.W - 2 - 28 - 22))
+    $restW = $S.W - 2 - $nameW - 28 - 2
+    $lines.Add((Format-NcLine @(('  ' + (Get-NcFit 'name' $nameW) + (Get-NcFit 'files' 11 -Right) + (Get-NcFit 'size' 12 -Right) + '     ' + '  where'), 'Hint') ''))
+
+    for ($row = $lvl.Top; $row -lt [Math]::Min($items.Count, $lvl.Top + $body); $row++) {
+        $n = $items[$row]
+        $sum = Get-NcSum $n
+        $selected = $null -ne (Get-NcSelectedAbove $n)
+        $mark = '  '
+        if ($selected) { $mark = $G.Sel + ' ' } elseif ($S.Partial[$n.Id]) { $mark = $G.Part + ' ' }
+        $style = $n.Style
+        $numStyle = 'Dim'
+        if ($selected) { $style = 'Sel'; $numStyle = 'Sel' }
+        elseif ($sum[0] -eq 0 -and -not $sum[2]) { $style = 'Hint'; $numStyle = 'Hint' }   # nothing to take: step back
+        $more = ''
+        if ($sum[2]) { $more = $G.Ell }
+        $tag = ''
+        if ($n.Mark) { $tag = '  ' + $G.Dot + ' ' + $n.Mark }
+        $name = Get-NcFit $n.Label ([Math]::Max(4, $nameW - $tag.Length))
+        $files = Get-NcFit ((Format-NcCount $sum[0]) + $more) 11 -Right
+        $size = Get-NcFit ((Format-NcSize $sum[1]) + $more) 12 -Right
+        $floor = '     '
+        if ($n.Floor -and $NcAges[(Get-NcAgeIndex $n)] -eq $NcRules.FloorDays) { $floor = Get-NcFit ('>{0}d' -f $NcRules.FloorDays) 5 -Right }
+        $where = ''; $whereStyle = 'Dim'
+        if ($n.Stat -and $n.Stat.Error) { $where = $n.Stat.Error; $whereStyle = 'Err' }
+        elseif ($n.Kind -eq 'File') { $where = (Format-NcAge $n.AgeDays) + ' old' }
+        elseif ($n.Kind -eq 'Group' -and -not $n.Path) { $where = Format-NcMany $n.Children.Count 'folder' }
+        elseif ($n.Path -and $n.Path -ne $n.Label -and $n.Parent.Kind -eq 'Group') { $where = $n.Path }
+        if ($where.Length -gt $restW -and $whereStyle -eq 'Dim') { $where = Get-NcFit $where $restW -Tail }
+        $segs = @($mark, 'Sel', $name, $style, (Get-NcFit $tag ($nameW - $name.Length)), 'Gold', $files, $numStyle, $size, $numStyle, $floor, 'Hint', '  ', 'Text', $where, $whereStyle)
+        if ($row -eq $lvl.Cursor) { $lines.Add((Format-NcLine $segs $style)) } else { $lines.Add((Format-NcLine $segs '')) }
+    }
+    if ($items.Count -eq 0) { $lines.Add((Format-NcLine @('  nothing here', 'Hint') '')) }
+
+    $msg = @((' ' + $S.Msg), $S.MsgStyle)
+    if (-not $S.Msg) {
+        if ($lvl.Node.Truncated) { $msg = @(' the first 5,000 entries are shown; v lists every file', 'Hint') }
+        elseif ($S.Notes.Count -gt 0 -and $S.Path.Count -eq 1) { $msg = @((' ' + $S.Notes[0]), 'Err') }
+    }
+    $back = 'back'
+    if ($S.Path.Count -eq 1) { $back = 'quit' }
+    $help = '{0}{1} move   {2} open   {3} back   Space select   v files   a age   p purge   r rescan   Esc {4}' -f $G.Up, $G.Down, $G.Right, $G.Left, $back
+    Complete-NcFrame $lines $msg $help
+}
+
+function Show-NcPager([string]$What, $Report, [string]$Kind, $Job) {
+    # a scrolling list: the files of a line (Kind files) or what a purge left behind (Kind skipped)
+    $top = 0
+    $S.Prev = @()
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $dirty = $true
+    while ($true) {
+        if (Test-NcResize) { $dirty = $true }
+        [void](Update-NcJobs)
+        $running = $Job -and ($Job.State -eq 'Running' -or $Job.State -eq 'NotStarted')
+        if ($dirty -or ($running -and $clock.ElapsedMilliseconds -ge 200) -or ($S.PagerRan -and -not $running)) {
+            $S.PagerRan = $running
+            $source = $Report.Lines
+            if ($Kind -eq 'skipped') { $source = $Report.SkipList }
+            $count = $source.Count
+            $body = [Math]::Max(1, $S.H - 6)
+            $top = [Math]::Max(0, [Math]::Min($top, $count - $body))
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add((Get-NcStatusBar ''))
+            $more = ''
+            if ($running) { $more = $G.Ell }
+            if ($Kind -eq 'files') {
+                $lines.Add((Format-NcLine @((' ' + $What), 'Text', ('   {0} in {1}{2}' -f (Format-NcSize $Report.Size), (Format-NcMany $Report.Files 'file'), $more), 'Dim') ''))
+            } else {
+                $lines.Add((Format-NcLine @((' ' + $What), 'Sel') ''))
+            }
+            $lines.Add((Format-NcLine @(($G.Rule * $S.W), 'Hint') ''))
+            if ($Kind -eq 'files') { $lines.Add((Format-NcLine @(((Get-NcFit 'size' 12 -Right) + (Get-NcFit 'age' 7 -Right) + '  file'), 'Hint') '')) }
+            else {
+                $head = '  nothing was skipped'
+                if ($count -gt 0) { $head = '  skipped, and still there:' }
+                $lines.Add((Format-NcLine @($head, 'Hint') ''))
+            }
+            for ($i = $top; $i -lt [Math]::Min($count, $top + $body); $i++) {
+                $l = $source[$i]
+                if ($Kind -eq 'files') {
+                    $lines.Add((Format-NcLine @((Get-NcFit (Format-NcSize $l[0]) 12 -Right), 'Dim', (Get-NcFit (Format-NcAge $l[1]) 7 -Right), 'Dim', '  ', 'Text', (Get-NcFit ([string]$l[2]) ($S.W - 21) -Tail), 'Text') ''))
+                } else {
+                    $lines.Add((Format-NcLine @(('  ' + (Get-NcFit ([string]$l) ($S.W - 2) -Tail)), 'Err') ''))
+                }
+            }
+            $msg = @('', 'Hint')
+            if ($Kind -eq 'files') {
+                if ($count -eq 0 -and -not $running) { $msg = @(' no files here that a purge would take', 'Hint') }
+                elseif ($Report.Files -gt $count) { $msg = @((' the first {0} files are listed' -f (Format-NcCount $count)), 'Hint') }
+                elseif ($count -gt 0) { $msg = @((' {0} - {1} of {2}' -f ($top + 1), [Math]::Min($count, $top + $body), (Format-NcCount $count)), 'Hint') }
+            }
+            Complete-NcFrame $lines $msg ('{0}{1} PgUp PgDn scroll   Esc back' -f $G.Up, $G.Down)
+            $clock.Restart()
+            $dirty = $false
+        }
+        if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 25; continue }
+        $k = [Console]::ReadKey($true)
+        $dirty = $true
+        $page = [Math]::Max(1, $S.H - 6)
+        switch ($k.Key) {
+            'UpArrow' { $top-- }
+            'DownArrow' { $top++ }
+            'PageUp' { $top -= $page }
+            'PageDown' { $top += $page }
+            'Home' { $top = 0 }
+            'End' { $top = [int]::MaxValue - $page }
+            { $_ -in 'Escape', 'LeftArrow', 'Enter' } { $S.Prev = @(); return }
+            default {
+                if ($k.KeyChar -in 'q', 'v') { $S.Prev = @(); return }
+                if ($k.KeyChar -eq 'k') { $top-- } elseif ($k.KeyChar -eq 'j') { $top++ }
+            }
+        }
+        if ($top -lt 0) { $top = 0 }
+    }
+}
+
+function Show-NcFiles($Node) {
+    # v: every file of the line that a purge would take, under the age filter in force
+    $report = New-NcReport
+    $leaves = [System.Collections.Generic.List[object]]::new()
+    Get-NcLeaves $Node $leaves
+    $walks = @(foreach ($n in $leaves) { Get-NcWalk $n 'List' $report })
+    $ctl = @{ Cancel = $false }
+    foreach ($w in $walks) { $w.Ctl = $ctl }
+    $job = Start-NcWork @(, $walks) @($report)
+    $what = (Get-NcCrumbs)
+    if ($Node.Id -ne $S.Path[$S.Path.Count - 1].Node.Id) { $what = $what + ' ' + $G.Sep + ' ' + $Node.Label.TrimEnd('\') }
+    Show-NcPager $what $report 'files' $job
+    $ctl.Cancel = $true
+}
+
+function Open-NcNode($Node) {
+    if ($Node.Kind -eq 'File') { return }
+    if ($Node.Kind -eq 'Dir') {
+        if (-not $Node.Browse) { Show-NcFiles $Node; return }
+        if ($null -eq $Node.Children) { Read-NcChildren $Node }
+    }
+    if ($Node.Children.Count -eq 0) {
+        if ($Node.Stat -and $Node.Stat.Error) { Set-NcMsg $Node.Stat.Error 'Err' } else { Set-NcMsg 'nothing in there' }
+        return
+    }
+    $S.Path.Add(@{ Node = $Node; Cursor = 0; Top = 0 })
+}
+
+function Invoke-NcPurge {
+    # p: one confirmation with the total, then the purge, then what was skipped
+    if ($S.Sel.Count -eq 0) { Set-NcMsg 'nothing selected: Space selects the line under the cursor'; return }
+    $tot = Get-NcSelected
+    if ($tot[2]) { Set-NcMsg ('still counting' + $G.Ell + ' one moment') 'Gold'; return }
+    if ($tot[0] -eq 0) { Set-NcMsg 'nothing to purge in the selection'; return }
+    $chosen = @($S.Sel.Values | Sort-Object { $_.Id })
+
+    # --- the confirmation: what goes, how much, and one question ---
+    $S.Prev = @()
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add((Get-NcStatusBar ''))
+    $lines.Add((Format-NcLine @(' what a purge takes', 'Text') ''))
+    $lines.Add((Format-NcLine @(($G.Rule * $S.W), 'Hint') ''))
+    $room = [Math]::Max(1, $S.H - 10)
+    $shown = 0
+    foreach ($n in $chosen) {
+        if ($shown -ge $room - 1 -and $chosen.Count -gt $room) { $lines.Add((Format-NcLine @(('  and ' + (Format-NcMany ($chosen.Count - $shown) 'more line')), 'Hint') '')); break }
+        $sum = Get-NcSum $n
+        $name = $n.Label
+        $p = $n.Parent
+        while ($p -and $p.Parent) { $name = $p.Label.TrimEnd('\') + ' ' + $G.Sep + ' ' + $name; $p = $p.Parent }
+        $lines.Add((Format-NcLine @(('  ' + (Get-NcFit $name ([Math]::Max(16, $S.W - 50)))), 'Sel', (Get-NcFit (Format-NcCount $sum[0]) 11 -Right), 'Dim',
+                    (Get-NcFit (Format-NcSize $sum[1]) 12 -Right), 'Dim', ('   ' + (Get-NcAgeText (Get-NcAgeIndex $n))), 'Hint') ''))
+        $shown++
+    }
+    $lines.Add((' ' * $S.W))
+    $lines.Add((Format-NcLine @(('  Purge {0} in {1}?' -f (Format-NcSize $tot[1]), (Format-NcMany $tot[0] 'file')), 'Err') ''))
+    $lines.Add((Format-NcLine @('  This is permanent: nothing goes to the recycle bin. Files in use are skipped and counted.', 'Hint') ''))
+    Complete-NcFrame $lines @('', 'Hint') 'y purge   any other key: back'
+    while (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 25; if (Test-NcResize) { $S.Prev = @(); return } }
+    $k = [Console]::ReadKey($true)
+    $S.Prev = @()
+    if ($k.KeyChar -ne 'y' -and $k.KeyChar -ne 'Y') { Set-NcMsg 'nothing purged'; return }
+
+    # --- the purge ---
+    $report = New-NcReport
+    $leaves = [System.Collections.Generic.List[object]]::new()
+    foreach ($n in $chosen) { Get-NcLeaves $n $leaves }
+    $ctl = @{ Cancel = $false }
+    $walks = @(foreach ($n in $leaves) { $w = Get-NcWalk $n 'Purge' $report; $w.Ctl = $ctl; $w })
+    $S.Ctl.Cancel = $true        # the counting stops: its numbers are about to be wrong
+    $job = Start-NcWork @(, $walks) @($report)
+    $stopped = $false
+    while ($job.State -eq 'Running' -or $job.State -eq 'NotStarted') {
+        [void](Test-NcResize)
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add((Get-NcStatusBar ''))
+        $lines.Add((Format-NcLine @((' purging' + $G.Ell), 'Gold') ''))
+        $lines.Add((Format-NcLine @(($G.Rule * $S.W), 'Hint') ''))
+        $lines.Add((Format-NcLine @(('  purged   {0} in {1}' -f (Format-NcSize $report.Size), (Format-NcMany $report.Files 'file')), 'Sel') ''))
+        $lines.Add((Format-NcLine @(('  skipped  {0}' -f (Format-NcMany $report.Skipped 'file')), 'Err') ''))
+        $note = @('', 'Hint')
+        if ($stopped) { $note = @((' stopping' + $G.Ell), 'Gold') }
+        Complete-NcFrame $lines $note 'Esc stop'
+        if ([Console]::KeyAvailable) {
+            if ([Console]::ReadKey($true).Key -eq 'Escape') { $ctl.Cancel = $true; $stopped = $true }
+        } else { Start-Sleep -Milliseconds 80 }
+    }
+    [void](Update-NcJobs)
+    $S.Sel = @{}; $S.Partial = @{}
+    $what = 'purged {0} in {1}' -f (Format-NcSize $report.Size), (Format-NcMany $report.Files 'file')
+    if ($report.Dirs -gt 0) { $what += ', {0}' -f (Format-NcMany $report.Dirs 'empty folder') }
+    $what += '   skipped {0} ({1})' -f (Format-NcMany $report.Skipped 'file'), (Format-NcSize $report.SkippedSize)
+    if ($report.Guarded -gt 0) { $what += '   {0} with database files left alone' -f (Format-NcMany $report.Guarded 'folder') }
+    if ($stopped) { $what += '   stopped early' }
+    Show-NcPager $what $report 'skipped' $null
+    Reset-NcTree
+    Set-NcMsg $what 'Sel'
+}
+
+function Reset-NcTree {
+    # count again, and come back to the same place
+    $keys = @(foreach ($lvl in $S.Path) { $lvl.Node.Label + '|' + $lvl.Node.Path })
+    $spots = @(foreach ($lvl in $S.Path) { $lvl.Cursor })
+    if ($S.Ctl) { $S.Ctl.Cancel = $true }
+    Build-NcTree
+    $S.Path[0].Cursor = $spots[0]
+    for ($i = 1; $i -lt $keys.Count; $i++) {
+        $here = $S.Path[$S.Path.Count - 1].Node
+        $next = $null
+        foreach ($c in $here.Children) { if (($c.Label + '|' + $c.Path) -eq $keys[$i]) { $next = $c; break } }
+        if (-not $next -or $next.Kind -eq 'File') { break }
+        if ($next.Kind -eq 'Dir') { if (-not $next.Browse) { break }; Read-NcChildren $next }
+        if ($next.Children.Count -eq 0) { break }
+        $S.Path.Add(@{ Node = $next; Cursor = $spots[$i]; Top = 0 })
+    }
+}
+
+function Invoke-NcKey($Key) {
+    $lvl = $S.Path[$S.Path.Count - 1]
+    $items = $lvl.Node.Children
+    $current = $null
+    if ($items.Count -gt 0) { $current = $items[[Math]::Max(0, [Math]::Min($lvl.Cursor, $items.Count - 1))] }
+    $page = [Math]::Max(1, $S.H - 6)
+    $S.Msg = ''
+    if ($Key.Key -eq 'C' -and ($Key.Modifiers -band [ConsoleModifiers]::Control)) { $S.Quit = $true; return }
+    switch ($Key.Key) {
+        'UpArrow' { $lvl.Cursor--; return }
+        'DownArrow' { $lvl.Cursor++; return }
+        'PageUp' { $lvl.Cursor -= $page; return }
+        'PageDown' { $lvl.Cursor += $page; return }
+        'Home' { $lvl.Cursor = 0; return }
+        'End' { $lvl.Cursor = $items.Count - 1; return }
+        { $_ -in 'RightArrow', 'Enter' } { if ($current) { Open-NcNode $current }; return }
+        'LeftArrow' { if ($S.Path.Count -gt 1) { $S.Path.RemoveAt($S.Path.Count - 1) }; return }
+        'Escape' { if ($S.Path.Count -gt 1) { $S.Path.RemoveAt($S.Path.Count - 1) } else { $S.Quit = $true }; return }
+        'Spacebar' { if ($current) { Switch-NcSelect $current }; return }
+    }
+    switch -CaseSensitive ([string]$Key.KeyChar) {
+        'q' { $S.Quit = $true }
+        'k' { $lvl.Cursor-- }
+        'j' { $lvl.Cursor++ }
+        'v' { if ($current) { Show-NcFiles $current } }
+        'a' { $S.Age = ($S.Age + 1) % $NcRules.AgeFilters.Count }
+        'p' { Invoke-NcPurge }
+        'r' { Reset-NcTree; Set-NcMsg 'counting again' }
+    }
+}
+
+function Start-NcScreen {
+    $S.C = Get-NcStyles
+    $before = @{ Encoding = [Console]::OutputEncoding; CtrlC = [Console]::TreatControlCAsInput; Title = $Host.UI.RawUI.WindowTitle }
+    $problem = $null
+    try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [Console]::TreatControlCAsInput = $true
+        $Host.UI.RawUI.WindowTitle = 'nclean'
+        # the other screen, no cursor, no line wrap
+        [Console]::Out.Write($G.Esc + '[?1049h' + $G.Esc + '[?25l' + $G.Esc + '[?7l')
+        [void](Test-NcResize)
+        Write-NcFrame @((Format-NcLine @(' nclean', 'Sys', ('   looking around' + $G.Ell), 'Hint') ''))
+        Build-NcTree
+        $dirty = $true
+        $wasBusy = $true
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $S.Quit) {
+            if (Test-NcResize) { $dirty = $true }
+            $busy = Update-NcJobs
+            if ($dirty -or $busy -ne $wasBusy -or ($busy -and $clock.ElapsedMilliseconds -ge 150)) {
+                Show-NcMain $busy
+                $clock.Restart(); $dirty = $false; $wasBusy = $busy
+            }
+            if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 25; continue }
+            $n = 0
+            while ([Console]::KeyAvailable -and $n -lt 30 -and -not $S.Quit) { Invoke-NcKey ([Console]::ReadKey($true)); $n++ }
+            $dirty = $true
+        }
+    }
+    catch { $problem = $_ }
+    finally {
+        if ($S.Ctl) { $S.Ctl.Cancel = $true }
+        [Console]::Out.Write($G.Esc + '[0m' + $G.Esc + '[?7h' + $G.Esc + '[?25h' + $G.Esc + '[?1049l')
+        [Console]::TreatControlCAsInput = $before.CtrlC
+        [Console]::OutputEncoding = $before.Encoding
+        $Host.UI.RawUI.WindowTitle = $before.Title
+        foreach ($j in $S.Jobs) { Remove-Job -Job $j.Job -Force -ErrorAction SilentlyContinue }
+    }
+    if ($problem) {
+        Write-Host ('nclean stopped: ' + $problem.Exception.Message)
+        Write-Host $problem.ScriptStackTrace
+        if ($Elevated) { [void](Read-Host 'Enter closes this window') }
+        exit 1
+    }
+}
+
+function Show-NcPlain {
+    # the overview as text, for a console that cannot do full screen; nothing is purged
+    Build-NcTree
+    while (Update-NcJobs) { Start-Sleep -Milliseconds 100 }
+    Write-Output ('nclean {0} on {1}: what a purge would take. Nothing is purged in this listing.' -f $NcVersion, $env:COMPUTERNAME)
+    foreach ($note in $S.Notes) { Write-Output $note }
+    Write-Output ''
+    foreach ($line in $S.Root.Children) {
+        $sum = Get-NcSum $line
+        $tag = ''
+        if ($line.Mark) { $tag = '  (' + $line.Mark + ')' }
+        $rule = ''
+        if ($line.Floor) { $rule = '  ' + (Get-NcAgeText (Get-NcAgeIndex $line)) }
+        Write-Output ('{0,-44} {1,11} {2,12}{3}' -f ($line.Label + $tag), (Format-NcCount $sum[0]), (Format-NcSize $sum[1]), $rule)
+        if ($line.Kind -ne 'Group') { continue }
+        foreach ($c in $line.Children) {
+            $sum = Get-NcSum $c
+            $where = $c.Path
+            if ($c.Stat -and $c.Stat.Error) { $where = $c.Stat.Error }
+            elseif ($c.Kind -eq 'Group') { $where = Format-NcMany $c.Children.Count 'folder' }
+            Write-Output ('  {0,-42} {1,11} {2,12}  {3}' -f $c.Label, (Format-NcCount $sum[0]), (Format-NcSize $sum[1]), $where)
+        }
+    }
+    foreach ($j in $S.Jobs) { Remove-Job -Job $j.Job -Force -ErrorAction SilentlyContinue }
+}
+
+if ($NcPlain) { Show-NcPlain } else { Start-NcScreen }

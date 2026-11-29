@@ -1,2 +1,75 @@
-# neo-windows-cleaner
-# neo-windows-cleaner
+# nclean
+
+See what temp files, caches and recycle bins take up on a Windows machine, and purge what you select. One PowerShell 7 script, no modules, for any Windows machine: a desktop, an RDP server, a mail server.
+
+```
+pwsh -File nclean.ps1
+```
+
+- **PowerShell 7** is required (`winget install Microsoft.PowerShell`).
+- **Administrator rights** are required. Started without them, nclean asks for elevation once.
+- `nclean.ps1 -List` prints the overview as plain text and purges nothing. The same happens when the output is redirected or the console cannot do full screen.
+
+## The screen
+
+The system lines come first: `C:\Temp`, `C:\Windows\Temp`, the Windows Update downloads and the like. Then comes one line per user, which sums up that user's temp folder, caches and recycle bin. Users who are logged on are marked. Sizes fill in while they are counted, so you can start right away.
+
+Open a line to see what is in it: a user's line opens their folders, a folder opens its contents. The bar at the top always shows how much is selected and the age filter in force.
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` | move (also `k` `j`, PgUp, PgDn, Home, End) |
+| `→` or Enter | open the line |
+| `←` | back one level |
+| Space | select or deselect the line under the cursor |
+| `v` | list every file of the line that a purge would take |
+| `a` | age filter: every file, older than a week, older than a month |
+| `p` | purge what is selected, after one confirmation with the total |
+| `r` | count again |
+| Esc | back one level; at the top, quit |
+| `q` | quit |
+
+Selecting a line selects everything in it. Open it and press Space on one of its lines to take just that one out again.
+
+`p` first shows what will go and how much, then asks once: `Purge 4.2 GB in 18,311 files?` Only `y` purges. A purge is permanent; nothing goes to the recycle bin. Afterwards nclean lists the files it skipped.
+
+## What it looks at
+
+**System:** `C:\Temp`, `C:\Windows\Temp`, `C:\Windows\SystemTemp`, the Windows Update download cache, Windows error reports, crash dumps (minidumps, `MEMORY.DMP`, live kernel reports), the service accounts' temp folders, and stray `.tmp` files found by searching `C:\` (top level only), `C:\Windows` and `C:\ProgramData`.
+
+**Per user:** `AppData\Local\Temp`, the Internet cache (`INetCache\IE` and `Low`), the cache folders of Edge, Chrome and Firefox, the Teams cache (classic and new), error reports, crash dumps, and the recycle bin (`$Recycle.Bin\<SID>` on every fixed drive, shown by user name).
+
+**On a server with Exchange:** one more line, *Exchange logs*. See below.
+
+## What it never does
+
+- **It never touches user data.** Documents, Desktop, Downloads, Pictures, Music, Videos, Favorites and OneDrive folders are never entered. Of a browser profile, only the cache folders are looked at: no bookmarks, passwords, history or settings. Outlook's and Office's folders inside `INetCache` are left alone, because people work on attachments and drafts there.
+- **It never forces anything.** A file that is in use is skipped and counted, and listed after the purge. The only thing nclean changes on a file is a read-only attribute.
+- **It never follows links.** Junctions, symbolic links and cloud placeholders are neither followed nor purged, and a folder that is itself a link is left alone.
+- **Younger than a day stays** where someone may be working right now, whatever the age filter says: for users who are logged on (or whose profile is in use), `C:\Windows\Temp`, `C:\Windows\SystemTemp`, the service accounts' temp folders, the `.tmp` search and the Exchange logs. These lines show `>1d`. In a recycle bin, age counts from when a file was thrown away.
+- **It never removes a folder that still holds anything.** Folders a purge leaves empty are removed in temp folders; in cache folders they stay.
+
+## Exchange
+
+On a server with Exchange installed, the line *Exchange logs* covers:
+
+- the **IIS logs**: each site's `logFile.directory` from IIS's configuration, with `C:\inetpub\logs\LogFiles` as the fallback (`*.log` only);
+- Exchange's own **diagnostic logs**: the `Logging` folder under the install path from the registry (`HKLM\SOFTWARE\Microsoft\ExchangeServer\v15\Setup`, `MsiInstallPath`), `*.log`, `*.blg` and `*.etl` only. Every subfolder is a line of its own.
+
+"Older than a month" is the usual age filter on a mail server.
+
+**nclean never touches the database transaction logs.** Those are the `*.log` files of the mailbox databases. Only a successful backup truncates them, and removing them by hand can make a database unrecoverable. nclean reads every database's file and log folder from Active Directory (where `Get-MailboxDatabase` reads `EdbFilePath` and `LogFolderPath` from) and never enters those folders. If it cannot read them, it leaves the whole Exchange line out rather than guess, and says so. As a second guard, any folder that holds database files (`*.edb`, `*.chk`, `*.jrs`) is skipped whole.
+
+## Colours
+
+nclean uses the wjk-classic palette in truecolour, falls back to plain ANSI colours where truecolour isn't available, and uses no colour at all when `NO_COLOR` is set.
+
+## The rules
+
+All paths, patterns, exclusions and age rules are in one block near the top of `nclean.ps1` ("Part 2: the rules").
+
+## License
+
+MIT, see [LICENSE](LICENSE).
