@@ -59,6 +59,26 @@ function Find-Pwsh {
     return $null
 }
 
+function New-PwshStagingDirectory {
+    # Start under the system's Program Files directory and set the ACL when
+    # creating the folder. The downloaded package inherits this ACL.
+    $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if (-not $programs) { throw 'The system Program Files directory was not found.' }
+    $path = Join-Path $programs ('nclean-pwsh-' + [Guid]::NewGuid().ToString('N'))
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $acl.SetOwner($admins)
+    foreach ($sid in @($admins, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    $dir = [System.IO.DirectoryInfo]::new($path)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $dir.Create($acl) }
+    else { [System.IO.FileSystemAclExtensions]::Create($dir, $acl) }
+    return $path
+}
+
 function Install-Pwsh {
     # with administrator rights: winget as a shortcut, Microsoft's MSI otherwise
     $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
@@ -77,8 +97,7 @@ function Install-Pwsh {
     if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
     switch ($arch) { 'AMD64' { $arch = 'x64' } 'ARM64' { $arch = 'arm64' } 'x86' { $arch = 'x86' } default { throw ('No PowerShell MSI for this processor: ' + $arch) } }
     $name = 'PowerShell-{0}-win-{1}.msi' -f $tag.Substring(1), $arch
-    $folder = Join-Path $env:TEMP ('nclean-pwsh-' + [Guid]::NewGuid().ToString('N'))
-    [void](New-Item -ItemType Directory -Path $folder)
+    $folder = New-PwshStagingDirectory
     try {
         $msi = Join-Path $folder $name
         Say ('Downloading ' + $name + ' from github.com/PowerShell ...')
@@ -88,7 +107,8 @@ function Install-Pwsh {
             throw ('The downloaded MSI is not signed by Microsoft (' + $signature.Status + '). Nothing was installed.')
         }
         Say ('Installing PowerShell ' + $tag.Substring(1) + ' ...')
-        $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/package', ('"' + $msi + '"'), '/quiet', '/norestart', 'ADD_PATH=1') -Wait -PassThru
+        $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
+        $process = Start-Process -FilePath $msiexec -ArgumentList @('/package', ('"' + $msi + '"'), '/quiet', '/norestart', 'ADD_PATH=1') -Wait -PassThru
         if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) { throw ('The PowerShell installer ended with code ' + $process.ExitCode + '.') }
     } finally {
         Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue

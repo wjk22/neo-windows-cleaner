@@ -31,7 +31,7 @@ param(
 )
 
 # MAJOR.MINOR is in the file VERSION; the last number counts the commits since VERSION last changed.
-$NcVersion = '0.1.2'
+$NcVersion = '0.1.3'
 
 # ============================================================================
 # Part 1: start. PowerShell 7 is required; administrator rights are asked for
@@ -224,7 +224,8 @@ $NcRules = @{
         # Exchange line.
         DbFilter   = '(|(objectClass=msExchPrivateMDB)(objectClass=msExchPublicMDB))'
         DbFile     = 'msExchEDBFile'
-        DbFolders  = @('msExchESEParamLogFilePath', 'msExchESEParamSystemPath')
+        DbLog      = 'msExchESEParamLogFilePath'
+        DbSystem   = 'msExchESEParamSystemPath'
     }
 }
 
@@ -242,14 +243,15 @@ $NcAges = [double[]](0, $NcRules.FloorDays, 7, 30)
 # So NcNative.Purge opens the file or folder itself (the link, never its
 # target), asks Windows through that handle where the object really is, and
 # removes that same object only if it is exactly where its path says, counted
-# from the line's anchor: a folder the user cannot swap (the profile folder,
-# or the parent of a system folder). Through the same handle it reads the
-# file's times: a file written to since it was counted, or younger than the
-# age rule, stays. In a recycle bin the age comes from the $I file instead.
+# from the line's anchor. Every folder from the drive root to the anchor
+# must be a real folder and is held open for the walk. The purge handle also
+# supplies the file's times: a file written to since it was counted, or younger
+# than the age rule, stays. In a recycle bin the age comes from the $I file.
 # ============================================================================
 
 $NcNativeSource = @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -274,10 +276,53 @@ public static class NcNative
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetFileInformationByHandle")]
     static extern bool SetDisposition(SafeFileHandle handle, int kind, ref byte delete, uint size);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length, Capacity; public IntPtr Buffer; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes
+    {
+        public int Length;
+        public IntPtr Root, Name;
+        public uint Attributes;
+        public IntPtr Security, QualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatus { public IntPtr Status, Information; }
+
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes,
+        out IoStatus status, uint share, uint options);
+
     const uint Folders = 0x02000000;     // FILE_FLAG_BACKUP_SEMANTICS: folders can be opened too
     const uint TheLink = 0x00200000;     // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target
-    const uint ShareAll = 7;             // as DeleteFile does: a file someone holds without sharing delete is "in use"
+    const uint ShareRead = 1, ShareWrite = 2, SharePurge = 4;
+    const uint ShareAll = ShareRead | ShareWrite | SharePurge;
     static readonly uint InfoSize = (uint)Marshal.SizeOf(typeof(BasicInfo));
+
+    static SafeFileHandle OpenChild(SafeFileHandle parent, string name)
+    {
+        var text = new UnicodeString { Length = (ushort)(name.Length * 2), Capacity = (ushort)((name.Length + 1) * 2) };
+        IntPtr nativeName = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+        try
+        {
+            text.Buffer = Marshal.StringToHGlobalUni(name);
+            Marshal.StructureToPtr(text, nativeName, false);
+            var attrs = new ObjectAttributes { Length = Marshal.SizeOf(typeof(ObjectAttributes)),
+                Root = parent.DangerousGetHandle(), Name = nativeName, Attributes = 0x40 }; // OBJ_CASE_INSENSITIVE
+            // FILE_OPEN_REPARSE_POINT: inspect this component without following it.
+            int status = NtOpenFile(out SafeFileHandle child, 0x80, ref attrs, out IoStatus io, ShareRead | ShareWrite, TheLink);
+            if (status >= 0) return child;
+            if (child != null) child.Dispose();
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(text.Buffer);
+            Marshal.FreeHGlobal(nativeName);
+        }
+    }
 
     static string Final(SafeFileHandle handle)
     {
@@ -292,10 +337,78 @@ public static class NcNative
         return sb.ToString().TrimEnd('\\');
     }
 
-    // Where a folder really is, links followed. null when it cannot be opened.
+    public sealed class Anchor : IDisposable
+    {
+        readonly List<SafeFileHandle> parents = new List<SafeFileHandle>();
+        public string Path { get; private set; }
+        public string Problem { get; private set; }
+
+        internal Anchor(string path)
+        {
+            // Open and hold each parent before opening its child. No parent
+            // can be renamed or removed while the walk uses this anchor.
+            if (path.Length < 3 || path[1] != ':' || path[2] != '\\')
+            {
+                Problem = "its anchor is not on a local drive: " + path;
+                return;
+            }
+            try
+            {
+                string part = path.Substring(0, 3);
+                if (!CheckPart(part, CreateFileW(@"\\?\" + part, 0x80, ShareRead | ShareWrite, IntPtr.Zero, 3, Folders | TheLink, IntPtr.Zero))) return;
+                foreach (string name in path.Substring(3).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    part = part.TrimEnd('\\') + "\\" + name;
+                    if (!CheckPart(part, OpenChild(parents[parents.Count - 1], name))) return;
+                }
+                Path = Final(parents[parents.Count - 1]);
+                if (Path == null) Problem = "its anchor cannot be resolved: " + path;
+            }
+            finally
+            {
+                if (Path == null) Dispose();
+            }
+        }
+
+        bool CheckPart(string part, SafeFileHandle handle)
+        {
+            if (handle != null) parents.Add(handle);
+            BasicInfo info;
+            if (handle == null || handle.IsInvalid || !GetFileInformationByHandleEx(handle, 0, out info, InfoSize))
+            {
+                Problem = "its anchor cannot be checked at " + part;
+                return false;
+            }
+            if ((info.Attributes & 0x400) != 0)
+            {
+                Problem = "a link at or above its anchor: " + part;
+                return false;
+            }
+            if ((info.Attributes & 0x10) != 0) return true;
+            Problem = "its anchor is not a folder at " + part;
+            return false;
+        }
+
+        public void Dispose()
+        {
+            for (int i = parents.Count - 1; i >= 0; i--) parents[i].Dispose();
+            parents.Clear();
+        }
+    }
+
+    public static Anchor OpenAnchor(string path) { return new Anchor(path); }
+
     public static string FinalPath(string path)
     {
-        using (var handle = CreateFileW(@"\\?\" + path, 0x80, ShareAll, IntPtr.Zero, 3, Folders, IntPtr.Zero))
+        using (var anchor = OpenAnchor(path)) { return anchor.Path; }
+    }
+
+    // Resolve an Exchange exclusion even when AD names it through a mount point.
+    // This path is only used to exclude objects, never as a purge anchor.
+    public static string ExcludedDirectory(string path)
+    {
+        string extended = path.StartsWith(@"\\?\") ? path : path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
+        using (var handle = CreateFileW(extended, 0x80, ShareAll, IntPtr.Zero, 3, Folders, IntPtr.Zero))
         {
             return handle.IsInvalid ? null : Final(handle);
         }
@@ -309,7 +422,8 @@ public static class NcNative
     public static int Purge(string path, string expected, bool folder, long notAfter)
     {
         // DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
-        using (var handle = CreateFileW(@"\\?\" + path, 0x10000 | 0x80 | 0x100, ShareAll, IntPtr.Zero, 3, Folders | TheLink, IntPtr.Zero))
+        uint share = folder ? ShareAll : ShareRead | SharePurge;
+        using (var handle = CreateFileW(@"\\?\" + path, 0x10000 | 0x80 | 0x100, share, IntPtr.Zero, 3, Folders | TheLink, IntPtr.Zero))
         {
             if (handle.IsInvalid)
             {
@@ -368,7 +482,8 @@ function Invoke-NcWalk {
     )
     $ci = [System.StringComparison]::OrdinalIgnoreCase
     $moved = 'not where its path says (a link)'
-    $within = { param($child, $parent) $child.Equals($parent, $ci) -or $child.StartsWith($parent + '\', $ci) }
+    $within = { param($child, $parent) $child.Equals($parent, $ci) -or $child.StartsWith($parent.TrimEnd('\') + '\', $ci) }
+    $anchorHandle = $null
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
         if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
@@ -381,25 +496,24 @@ function Invoke-NcWalk {
         }
         foreach ($p in $Guard.Inside) { if (& $within $full $p) { $refuse = 'user data' } }
         foreach ($p in $Guard.Exclude) { if (& $within $full $p) { $refuse = 'a mail database' } }
-        $stop = [System.IO.Path]::GetFullPath($Anchor).TrimEnd('\')
+        $anchorPath = [System.IO.Path]::GetFullPath($Anchor)
+        $stop = $anchorPath.TrimEnd('\')
         $linkAt = $null
         if (-not $refuse -and -not (& $within $full $stop)) { $refuse = 'outside its line' }
         if (-not $refuse) {
-            $probe = $full
-            while ($probe -and $probe.Length -gt $stop.Length) {
-                if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; $linkAt = $probe; break }
-                $probe = [System.IO.Path]::GetDirectoryName($probe)
-            }
+            $anchorHandle = [NcNative]::OpenAnchor($anchorPath)
+            $refuse = $anchorHandle.Problem
         }
-        # A purge checks every object again through its own handle, against where the anchor really is.
-        $anchorFinal = $null
-        if (-not $refuse -and $Mode -eq 'Purge') {
-            if ('NcNative' -as [type]) {
-                $open = $stop
-                if ($open.Length -le 2) { $open += '\' }
-                $anchorFinal = [NcNative]::FinalPath($open)
+        if (-not $refuse) {
+            $actual = $anchorHandle.Path + $full.Substring($stop.Length).TrimEnd('\')
+            foreach ($p in $Guard.PhysicalExclude) { if (& $within $actual $p) { $refuse = 'a mail database' } }
+        }
+        if (-not $refuse) {
+            $probe = $stop
+            foreach ($name in $full.Substring($stop.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
+                $probe += '\' + $name
+                if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; $linkAt = $probe; break }
             }
-            if (-not $anchorFinal) { $refuse = 'its place cannot be checked' }
         }
         if ($refuse) {
             if ($Mode -eq 'Scan') { $Out.Error = 'left alone: ' + $refuse; $Out.State = 'done' }
@@ -410,6 +524,7 @@ function Invoke-NcWalk {
             }
             return
         }
+        $anchorFinal = $anchorHandle.Path
 
         $now = [DateTime]::UtcNow
         # Purge: a file must not have been written to after these, read through its own handle
@@ -459,6 +574,7 @@ function Invoke-NcWalk {
                 if (-not $atRoot) {
                     # user data, a mail database, or a folder this line leaves out
                     if ($deny.Contains($dir)) { continue }
+                    if ($Guard.PhysicalExclude -and $Guard.PhysicalExclude.Contains($anchorFinal + $dir.Substring($stop.Length))) { continue }
                     $pruned = $false
                     if ($Rule.Prune) { foreach ($p in $Rule.Prune) { if ($dir.Equals($p, $ci)) { $pruned = $true; break } } }
                     if ($pruned) { continue }
@@ -609,6 +725,9 @@ function Invoke-NcWalk {
             if ($Mode -eq 'Purge') { $Out.Skipped = [long]$Out.Skipped + 1 }
         }
     }
+    finally {
+        if ($anchorHandle) { $anchorHandle.Dispose() }
+    }
 }
 
 # ============================================================================
@@ -660,11 +779,15 @@ function Resolve-NcPaths([string]$Pattern) {
         $next = @()
         foreach ($d in $found) {
             if ($seg.Contains('*')) {
+                $held = $null
                 try {
+                    $held = [NcNative]::OpenAnchor([System.IO.Path]::GetFullPath($d))
+                    if ($held.Problem) { continue }
                     foreach ($x in [System.IO.Directory]::GetDirectories($d, $seg)) {
                         if (([int][System.IO.File]::GetAttributes($x) -band 0x400) -eq 0) { $next += $x }
                     }
                 } catch { }
+                finally { if ($held) { $held.Dispose() } }
             } else {
                 $x = [System.IO.Path]::Combine($d, $seg)
                 if ([System.IO.Directory]::Exists($x)) { $next += $x }
@@ -801,21 +924,40 @@ function Get-NcAccount([string]$Sid) {
     } catch { return $null }
 }
 
-function Get-NcDbFolders($Properties) {
-    # the folders of one database from its entry in Active Directory: where its
-    # .edb is, its log folder and its system folder; each on its own, so a
-    # database without an .edb path still gives its log and system folders
+function Get-NcDbPath([string]$Path) {
+    if (-not $Path -or -not [System.IO.Path]::IsPathFullyQualified($Path)) { return $null }
+    $Path = $Path.Replace('/', '\')
+    if ($Path -match '^\\\\\?\\[A-Za-z]:\\') { $Path = $Path.Substring(4) }
+    try { return [System.IO.Path]::GetFullPath($Path) } catch { return $null }
+}
+
+function Get-NcDbFolders($Properties, [ref]$LogKnown) {
+    # The log path is mandatory. Keep every other known database folder as well.
     $folders = @()
-    $edb = [string]($Properties[$NcRules.Exchange.DbFile.ToLowerInvariant()] | Select-Object -First 1)
+    $log = Get-NcDbPath ([string]($Properties[$NcRules.Exchange.DbLog.ToLowerInvariant()] | Select-Object -First 1))
+    if ($LogKnown) { $LogKnown.Value = [bool]$log }
+    $edb = Get-NcDbPath ([string]($Properties[$NcRules.Exchange.DbFile.ToLowerInvariant()] | Select-Object -First 1))
     if ($edb) {
         $d = [System.IO.Path]::GetDirectoryName($edb)
-        if ($d) { $folders += $d.TrimEnd('\') }
+        if ($d) { $folders += $d }
     }
-    foreach ($a in $NcRules.Exchange.DbFolders) {
-        $f = [string]($Properties[$a.ToLowerInvariant()] | Select-Object -First 1)
-        if ($f) { $folders += $f.TrimEnd('\') }
+    if ($log) { $folders += $log }
+    $system = Get-NcDbPath ([string]($Properties[$NcRules.Exchange.DbSystem.ToLowerInvariant()] | Select-Object -First 1))
+    if ($system) { $folders += $system }
+    return $folders | ForEach-Object { if ($_.Length -gt 3) { $_.TrimEnd('\') } else { $_ } }
+}
+
+function Get-NcDbExclusions($Hits) {
+    $folders = @{}
+    $count = 0
+    $missingLogs = 0
+    foreach ($hit in $Hits) {
+        $count++
+        $logKnown = $false
+        foreach ($f in @(Get-NcDbFolders $hit.Properties ([ref]$logKnown))) { $folders[$f] = $true }
+        if (-not $logKnown) { $missingLogs++ }
     }
-    return $folders
+    return @{ Known = ($count -gt 0 -and $missingLogs -eq 0); Databases = @($folders.Keys) }
 }
 
 function Get-NcExchange {
@@ -830,21 +972,19 @@ function Get-NcExchange {
             $searcher = [System.DirectoryServices.DirectorySearcher]::new([adsi]('LDAP://CN=Microsoft Exchange,CN=Services,' + $config))
             $searcher.Filter = $NcRules.Exchange.DbFilter
             $searcher.PageSize = 500
-            foreach ($a in @($NcRules.Exchange.DbFile) + $NcRules.Exchange.DbFolders) { [void]$searcher.PropertiesToLoad.Add($a) }
-            $folders = @{}
-            $count = 0
-            $blank = 0
-            foreach ($hit in $searcher.FindAll()) {
-                $count++
-                $mine = @(Get-NcDbFolders $hit.Properties)
-                if ($mine.Count -eq 0) { $blank++ }
-                foreach ($f in $mine) { $folders[$f] = $true }
+            foreach ($a in @($NcRules.Exchange.DbFile, $NcRules.Exchange.DbLog, $NcRules.Exchange.DbSystem)) { [void]$searcher.PropertiesToLoad.Add($a) }
+            $hits = $null
+            try {
+                $hits = $searcher.FindAll()
+                $db = Get-NcDbExclusions $hits
+                $x.Known = $db.Known
+                $x.Databases = $db.Databases
+            } finally {
+                if ($null -ne $hits) { $hits.Dispose() }
+                $searcher.Dispose()
             }
-            # No database found is not the same as no database: only a list we
-            # could read counts, and a database that names no folder is unknown.
-            if ($count -gt 0 -and $blank -eq 0) { $x.Known = $true; $x.Databases = @($folders.Keys) }
         }
-    } catch { }
+    } catch { $x.Known = $false }
     $dirs = @{}
     try {
         $xml = [xml](Get-Content -LiteralPath (Expand-NcPath $NcRules.Exchange.IisConfig) -Raw -ErrorAction Stop)
@@ -953,11 +1093,16 @@ function Build-NcTree {
         }
     }
     $exclude = @()
-    if ($exchange -and $exchange.Known) { $exclude = @($exchange.Databases) }
+    if ($exchange) { $exclude = @($exchange.Databases) }
     $deny = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $physical = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($p in $inside) { [void]$deny.Add($p) }
-    foreach ($p in $exclude) { [void]$deny.Add($p) }
-    $S.Guard = @{ Above = $above.ToArray(); Inside = $inside.ToArray(); Exclude = $exclude; Deny = $deny }
+    foreach ($p in $exclude) {
+        [void]$deny.Add($p)
+        $resolved = [NcNative]::ExcludedDirectory($p)
+        if ($resolved) { [void]$physical.Add($resolved) }
+    }
+    $S.Guard = @{ Above = $above.ToArray(); Inside = $inside.ToArray(); Exclude = $exclude; Deny = $deny; PhysicalExclude = $physical }
 
     $root = New-NcNode -Kind 'Group' -Label $env:COMPUTERNAME -Path '' -Parent $null
     $top = [System.Collections.Generic.List[object]]::new()
@@ -968,7 +1113,7 @@ function Build-NcTree {
 
     if ($exchange) {
         if (-not $exchange.Known) {
-            $S.Notes += 'Exchange is installed, but its databases could not be read from Active Directory: no Exchange line.'
+            $S.Notes += 'Exchange is installed, but Active Directory did not provide every database log folder: no Exchange line.'
         } else {
             $line = New-NcNode -Kind 'Group' -Label 'Exchange logs' -Path '' -Parent $root -Style 'Sys'
             $line.Floor = $true
@@ -1061,8 +1206,14 @@ function Read-NcChildren($Node) {
     $Node.Children = $kids
     if ($Node.Stat.Error) { return }
     $rule = $Node.Rule
-    try { $entries = [object[]]@([System.IO.DirectoryInfo]::new($Node.Path).EnumerateFileSystemInfos('*', $S.ListOpts)) }
+    $held = $null
+    try {
+        $held = [NcNative]::OpenAnchor([System.IO.Path]::GetFullPath($Node.Path))
+        if ($held.Problem) { $Node.Stat.Error = 'left alone: ' + $held.Problem; return }
+        $entries = [object[]]@([System.IO.DirectoryInfo]::new($Node.Path).EnumerateFileSystemInfos('*', $S.ListOpts))
+    }
     catch { return }
+    finally { if ($held) { $held.Dispose() } }
     if ($rule.Ese) { foreach ($e in $entries) { if ($rule.Ese -contains $e.Extension) { return } } }
     $names = [string[]]@(foreach ($e in $entries) { $e.Name })
     [Array]::Sort($names, $entries, [System.StringComparer]::OrdinalIgnoreCase)
@@ -1523,8 +1674,8 @@ function Invoke-NcPurge {
     [void](Update-NcLoggedOn)        # once more, right before the purge
 
     # --- the purge ---
-    $filter = Get-NcAgeText ([Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age]))
     $run = Start-NcPurge $chosen
+    if ($run.Error) { Set-NcMsg $run.Error 'Err'; return }
     $parts = $run.Parts; $job = $run.Job; $ctl = $run.Ctl
     $report = @{ Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Guarded = 0L }
     $stopped = $false
@@ -1552,7 +1703,7 @@ function Invoke-NcPurge {
     $what += '   skipped {0} ({1})' -f (Format-NcMany $report.Skipped 'file'), (Format-NcSize $report.SkippedSize)
     if ($report.Guarded -gt 0) { $what += '   {0} with database files left alone' -f (Format-NcMany $report.Guarded 'folder') }
     if ($stopped) { $what += '   stopped early' }
-    $logged = Write-NcLogPurge $parts $report $filter $stopped
+    $logged = Write-NcLogPurge $parts $report $stopped
     Show-NcPager $what $report 'skipped' $null
     Reset-NcTree
     if ($logged) { Set-NcMsg $logged 'Err' } else { Set-NcMsg $what 'Sel' }
@@ -1562,6 +1713,7 @@ function Start-NcPurge($Chosen) {
     # The purge itself, without the screen: one report per chosen line, so the
     # log can say what each line gave. Runs in the background; returns the parts,
     # the job and the switch that stops it.
+    if ($S.NoPurge) { return @{ Error = 'purging is not possible here: ' + $S.NoPurge } }
     $ctl = @{ Cancel = $false }
     $parts = @(foreach ($n in $Chosen) { @{ Node = $n; Report = (New-NcReport ([bool]$S.LogFile)); Age = (Get-NcAgeText (Get-NcAgeIndex $n)) } })
     $walks = [System.Collections.Generic.List[object]]::new()
@@ -1569,6 +1721,14 @@ function Start-NcPurge($Chosen) {
         $leaves = [System.Collections.Generic.List[object]]::new()
         Get-NcLeaves $part.Node $leaves
         foreach ($leaf in $leaves) { $w = Get-NcWalk $leaf 'Purge' $part.Report; $w.Ctl = $ctl; $walks.Add($w) }
+    }
+    if ($S.LogFile) {
+        $filter = Get-NcAgeText ([Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age]))
+        try { Write-NcLogPlan $parts $walks $filter }
+        catch {
+            $S.NoPurge = 'the confirmed plan could not be written to the log (' + $_.Exception.Message + ')'
+            return @{ Error = 'nothing purged: ' + $S.NoPurge }
+        }
     }
     $S.Ctl.Cancel = $true        # the counting stops: its numbers are about to be wrong
     $job = Start-NcWork @(, $walks.ToArray()) @($parts | ForEach-Object { $_.Report })
@@ -1592,12 +1752,28 @@ function Get-NcTotals($Parts) {
 # from. A purge is not possible when the log cannot be written.
 # ============================================================================
 
+function Write-NcLogText([string]$Text) {
+    $S.LogWriter.Write($Text)
+    $S.LogWriter.Flush()
+    $S.LogWriter.BaseStream.Flush($true)
+}
+
 function Open-NcLog {
     if (-not $NcLogDir) { return }
+    $stream = $null
     try {
         $stamp = (Get-Date).ToString('yyyy-MM-dd-HHmm', $S.Inv)
-        $path = [System.IO.Path]::Combine($NcLogDir, ('nclean-{0}-log.md' -f $stamp))
-        for ($i = 2; [System.IO.File]::Exists($path); $i++) { $path = [System.IO.Path]::Combine($NcLogDir, ('nclean-{0}-{1}-log.md' -f $stamp, $i)) }
+        for ($i = 1; -not $stream; $i++) {
+            $name = 'nclean-{0}-log.md' -f $stamp
+            if ($i -gt 1) { $name = 'nclean-{0}-{1}-log.md' -f $stamp, $i }
+            $path = [System.IO.Path]::Combine($NcLogDir, $name)
+            try {
+                $stream = [System.IO.FileStream]::new($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+            } catch [System.IO.IOException] {
+                if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin 80, 183) { throw }
+            }
+        }
+        $S.LogWriter = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
         $text = [System.Text.StringBuilder]::new()
         [void]$text.AppendLine('# nclean log').AppendLine()
         [void]$text.AppendLine('- Machine: ' + $env:COMPUTERNAME)
@@ -1605,11 +1781,13 @@ function Open-NcLog {
         [void]$text.AppendLine('- Version: nclean ' + $NcVersion)
         [void]$text.AppendLine('- Started: ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', $S.Inv))
         [void]$text.AppendLine('- Age filter at start: ' + (Get-NcAgeText ([Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age]))))
-        [System.IO.File]::WriteAllText($path, $text.ToString(), [System.Text.UTF8Encoding]::new($false))
+        Write-NcLogText $text.ToString()
         $S.LogFile = $path
         $S.LogPurges = 0
         Set-NcMsg ('log: ' + $path)
     } catch {
+        if ($stream) { $stream.Dispose() }
+        $S.LogWriter = $null
         $S.NoPurge = 'the log cannot be written in ' + $NcLogDir + ' (' + $_.Exception.Message + ')'
         Set-NcMsg ('purging is not possible here: ' + $S.NoPurge) 'Err'
     }
@@ -1622,14 +1800,28 @@ function Get-NcLineName($Node) {
     return $name
 }
 
-function Write-NcLogPurge($Parts, $Total, [string]$Filter, [bool]$Stopped) {
+function Write-NcLogPlan($Parts, $Walks, [string]$Filter) {
+    $t = [System.Text.StringBuilder]::new()
+    [void]$t.AppendLine().AppendLine(('## Purge {0}, {1}' -f ($S.LogPurges + 1), (Get-Date).ToString('HH:mm:ss', $S.Inv))).AppendLine()
+    [void]$t.AppendLine('Age filter: ' + $Filter).AppendLine()
+    [void]$t.AppendLine('### Confirmed plan').AppendLine()
+    foreach ($part in $Parts) {
+        $sum = Get-NcSum $part.Node
+        [void]$t.AppendLine(('- {0}: {1} in {2}' -f (Get-NcLineName $part.Node), (Format-NcSize $sum[1]), (Format-NcMany $sum[0] 'file')))
+    }
+    [void]$t.AppendLine().AppendLine('```text')
+    foreach ($w in $Walks) { [void]$t.AppendLine(('{0}  {1}' -f (Get-NcAgeText ([Array]::IndexOf($NcAges, $w.MinAgeDays))), $w.Path)) }
+    [void]$t.AppendLine('```')
+    Write-NcLogText $t.ToString()
+    $S.LogPurges++
+}
+
+function Write-NcLogPurge($Parts, $Total, [bool]$Stopped) {
     # returns a message when the log could not be written, otherwise nothing
     if (-not $S.LogFile) { return $null }
-    $S.LogPurges++
     $cell = { param($t) ([string]$t).Replace('|', '\|') }
     $t = [System.Text.StringBuilder]::new()
-    [void]$t.AppendLine().AppendLine(('## Purge {0}, {1}' -f $S.LogPurges, (Get-Date).ToString('HH:mm:ss', $S.Inv))).AppendLine()
-    [void]$t.AppendLine('Age filter: ' + $Filter).AppendLine()
+    [void]$t.AppendLine().AppendLine('### Result').AppendLine()
     [void]$t.AppendLine('| Line | Age rule | Purged | Size | Empty folders | Skipped |')
     [void]$t.AppendLine('| --- | --- | --- | ---: | ---: | ---: |')
     foreach ($part in $Parts) {
@@ -1662,7 +1854,7 @@ function Write-NcLogPurge($Parts, $Total, [string]$Filter, [bool]$Stopped) {
         [void]$t.AppendLine('```')
     }
     try {
-        [System.IO.File]::AppendAllText($S.LogFile, $t.ToString(), [System.Text.UTF8Encoding]::new($false))
+        Write-NcLogText $t.ToString()
         return $null
     } catch {
         $S.NoPurge = 'the log cannot be written (' + $_.Exception.Message + ')'
@@ -1675,7 +1867,11 @@ function Close-NcLog {
     $t = [System.Text.StringBuilder]::new().AppendLine()
     if ($S.LogPurges -eq 0) { [void]$t.AppendLine('Nothing was purged.') }
     [void]$t.AppendLine('Ended: ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', $S.Inv))
-    try { [System.IO.File]::AppendAllText($S.LogFile, $t.ToString(), [System.Text.UTF8Encoding]::new($false)) } catch { }
+    try { Write-NcLogText $t.ToString() } catch { }
+    finally {
+        try { $S.LogWriter.Dispose() } catch { }
+        $S.LogWriter = $null
+    }
 }
 
 function Reset-NcTree {
@@ -1779,6 +1975,7 @@ function Start-NcScreen {
 
 function Show-NcPlain {
     # the overview as text, for a console that cannot do full screen; nothing is purged
+    Initialize-NcNative
     Build-NcTree
     while (Update-NcJobs) { Start-Sleep -Milliseconds 100 }
     Write-Output ('nclean {0} on {1}: what a purge would take. Nothing is purged in this listing.' -f $NcVersion, $env:COMPUTERNAME)
@@ -1788,6 +1985,7 @@ function Show-NcPlain {
         $sum = Get-NcSum $line
         $tag = ''
         if ($line.Mark) { $tag = '  (' + $line.Mark + ')' }
+        if ($line.Stat -and $line.Stat.Error) { $tag += '  ' + $line.Stat.Error }
         $rule = ''
         if ($line.Floor) { $rule = '  ' + (Get-NcAgeText (Get-NcAgeIndex $line)) }
         Write-Output ('{0,-44} {1,11} {2,12}{3}' -f ($line.Label + $tag), (Format-NcCount $sum[0]), (Format-NcSize $sum[1]), $rule)
