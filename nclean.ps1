@@ -24,7 +24,8 @@ param(
     [switch]$Elevated   # set by nclean itself when it restarts as administrator
 )
 
-$NcVersion = '0.1'
+# MAJOR.MINOR is in the file VERSION; the last number counts the commits since VERSION last changed.
+$NcVersion = '0.1.1'
 
 # ============================================================================
 # Part 1: start. PowerShell 7 is required; administrator rights are asked for
@@ -44,6 +45,12 @@ $NcIsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsId
 if (-not $NcIsAdmin) {
     if ($Elevated -or $NcPlain) {
         Write-Host 'nclean needs administrator rights. Start it from an elevated console.'
+        exit 1
+    }
+    $drive = [System.IO.Path]::GetPathRoot($PSCommandPath)
+    if ($drive -notlike '\\*' -and [System.IO.DriveInfo]::new($drive).DriveType -eq [System.IO.DriveType]::Network) {
+        Write-Host 'nclean is on a mapped network drive, and an elevated console does not see that drive.'
+        Write-Host 'Run install.ps1 once (it puts nclean on this computer), or copy nclean.ps1 to a local folder.'
         exit 1
     }
     try {
@@ -76,8 +83,8 @@ $NcRules = @{
     AgeFilters = @(0, 7, 30)
 
     # Where someone may be working right now (logged-on users, the service
-    # accounts, the .tmp search, Exchange), files younger than this many days
-    # stay, whatever the age filter says.
+    # accounts, Windows Update, the .tmp search, Exchange), files younger than
+    # this many days stay, whatever the age filter says.
     FloorDays = 1
 
     Kinds = @{
@@ -99,7 +106,7 @@ $NcRules = @{
         @{ Label = '%SystemDrive%\Temp'; Kind = 'All'; Paths = @('%SystemDrive%\Temp') }
         @{ Label = '%SystemRoot%\Temp'; Kind = 'All'; Floor = $true; Paths = @('%SystemRoot%\Temp') }
         @{ Label = '%SystemRoot%\SystemTemp'; Kind = 'All'; Floor = $true; Paths = @('%SystemRoot%\SystemTemp') }
-        @{ Label = 'Windows Update downloads'; Kind = 'All'; Paths = @('%SystemRoot%\SoftwareDistribution\Download') }
+        @{ Label = 'Windows Update downloads'; Kind = 'All'; Floor = $true; Paths = @('%SystemRoot%\SoftwareDistribution\Download') }
         @{ Label = 'Windows error reports'; Kind = 'All'; Paths = @(
                 '%ProgramData%\Microsoft\Windows\WER\ReportArchive'
                 '%ProgramData%\Microsoft\Windows\WER\ReportQueue'
@@ -175,7 +182,8 @@ $NcRules = @{
         # The databases and their transaction logs are found in Active
         # Directory (where Get-MailboxDatabase reads EdbFilePath and
         # LogFolderPath from). Their folders are never entered. If they cannot
-        # be found, there is no Exchange line.
+        # be found, or one database names no folder at all, there is no
+        # Exchange line.
         DbFilter   = '(|(objectClass=msExchPrivateMDB)(objectClass=msExchPublicMDB))'
         DbFile     = 'msExchEDBFile'
         DbFolders  = @('msExchESEParamLogFilePath', 'msExchESEParamSystemPath')
@@ -190,7 +198,115 @@ $NcAges = [double[]](0, $NcRules.FloorDays, 7, 30)
 # files go. Scan counts, List names and Purge removes; all three walk the same
 # way and apply the same rules, so what the screen shows is what a purge takes.
 # It runs in background threads and gets everything it needs as parameters.
+#
+# A purge never trusts a path twice. A user owns their own Temp and can swap a
+# folder for a link between the moment nclean looks and the moment it purges.
+# So NcNative.Purge opens the file or folder itself (the link, never its
+# target), asks Windows through that handle where the object really is, and
+# removes that same object only if it is exactly where its path says, counted
+# from the line's anchor: a folder the user cannot swap (the profile folder,
+# or the parent of a system folder).
 # ============================================================================
+
+$NcNativeSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class NcNative
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInfo { public long Created, Accessed, Written, Changed; public uint Attributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out BasicInfo info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref BasicInfo info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetFileInformationByHandle")]
+    static extern bool SetDisposition(SafeFileHandle handle, int kind, ref byte delete, uint size);
+
+    const uint Folders = 0x02000000;     // FILE_FLAG_BACKUP_SEMANTICS: folders can be opened too
+    const uint TheLink = 0x00200000;     // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target
+    const uint ShareAll = 7;             // as DeleteFile does: a file someone holds without sharing delete is "in use"
+    static readonly uint InfoSize = (uint)Marshal.SizeOf(typeof(BasicInfo));
+
+    static string Final(SafeFileHandle handle)
+    {
+        var sb = new StringBuilder(1024);
+        uint n = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 1);     // 1: \\?\Volume{...}\path, normalized
+        if (n > sb.Capacity)
+        {
+            sb = new StringBuilder((int)n + 1);
+            n = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 1);
+        }
+        if (n == 0 || n > sb.Capacity) return null;
+        return sb.ToString().TrimEnd('\\');
+    }
+
+    // Where a folder really is, links followed. null when it cannot be opened.
+    public static string FinalPath(string path)
+    {
+        using (var handle = CreateFileW(@"\\?\" + path, 0x80, ShareAll, IntPtr.Zero, 3, Folders, IntPtr.Zero))
+        {
+            return handle.IsInvalid ? null : Final(handle);
+        }
+    }
+
+    // Opens the file or folder itself, checks through the handle that it is where its path says,
+    // and removes that same object. A folder goes only when it is empty.
+    // 0 purged, 1 gone already, 2 in use, 3 no access, 4 not where its path says, 5 failed, 6 folder not empty
+    public static int Purge(string path, string expected, bool folder)
+    {
+        // DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+        using (var handle = CreateFileW(@"\\?\" + path, 0x10000 | 0x80 | 0x100, ShareAll, IntPtr.Zero, 3, Folders | TheLink, IntPtr.Zero))
+        {
+            if (handle.IsInvalid)
+            {
+                int e = Marshal.GetLastWin32Error();
+                return e == 2 || e == 3 ? 1 : e == 32 ? 2 : e == 5 ? 3 : 5;
+            }
+            BasicInfo info;
+            if (!GetFileInformationByHandleEx(handle, 0, out info, InfoSize)) return 5;
+            if ((info.Attributes & 0x400) != 0) return 4;                    // a link
+            if (((info.Attributes & 0x10) != 0) != folder) return 4;         // a folder where a file was, or the other way round
+            string final = Final(handle);
+            if (final == null || !string.Equals(final, expected, StringComparison.OrdinalIgnoreCase)) return 4;
+
+            bool readOnly = (info.Attributes & 1) != 0;                      // an attribute, not a lock: cleared for the purge
+            if (readOnly)
+            {
+                var clear = new BasicInfo();
+                clear.Attributes = info.Attributes & ~1u;
+                if (clear.Attributes == 0) clear.Attributes = 0x80;          // 0 would mean "leave as it is"
+                if (!SetFileInformationByHandle(handle, 0, ref clear, InfoSize)) return 3;
+            }
+            byte yes = 1;
+            if (SetDisposition(handle, 4, ref yes, 1)) return 0;             // gone when this handle closes
+            int error = Marshal.GetLastWin32Error();
+            if (readOnly)
+            {
+                var back = new BasicInfo();
+                back.Attributes = info.Attributes;
+                SetFileInformationByHandle(handle, 0, ref back, InfoSize);
+            }
+            return error == 145 ? 6 : error == 32 ? 2 : error == 5 ? 3 : 5;
+        }
+    }
+}
+'@
+
+function Initialize-NcNative {
+    if (-not ('NcNative' -as [type])) { Add-Type -TypeDefinition $NcNativeSource -ErrorAction Stop }
+}
 
 function Invoke-NcWalk {
     param(
@@ -220,17 +336,31 @@ function Invoke-NcWalk {
         }
         foreach ($p in $Guard.Inside) { if (& $within $full $p) { $refuse = 'user data' } }
         foreach ($p in $Guard.Exclude) { if (& $within $full $p) { $refuse = 'a mail database' } }
+        $stop = [System.IO.Path]::GetFullPath($Anchor).TrimEnd('\')
+        if (-not $refuse -and -not (& $within $full $stop)) { $refuse = 'outside its line' }
         if (-not $refuse) {
-            $stop = [System.IO.Path]::GetFullPath($Anchor).TrimEnd('\')
             $probe = $full
             while ($probe -and $probe.Length -gt $stop.Length) {
                 if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; break }
                 $probe = [System.IO.Path]::GetDirectoryName($probe)
             }
         }
+        # A purge checks every object again through its own handle, against where the anchor really is.
+        $anchorFinal = $null
+        if (-not $refuse -and $Mode -eq 'Purge') {
+            if ('NcNative' -as [type]) {
+                $open = $stop
+                if ($open.Length -le 2) { $open += '\' }
+                $anchorFinal = [NcNative]::FinalPath($open)
+            }
+            if (-not $anchorFinal) { $refuse = 'its place cannot be checked' }
+        }
         if ($refuse) {
             if ($Mode -eq 'Scan') { $Out.Error = 'left alone: ' + $refuse; $Out.State = 'done' }
-            else { [void]$Out.SkipList.Add('left alone, ' + $refuse + ': ' + $full) }
+            else {
+                [void]$Out.SkipList.Add('left alone, ' + $refuse + ': ' + $full)
+                if ($Mode -eq 'Purge') { $Out.Skipped = [long]$Out.Skipped + 1 }
+            }
             return
         }
 
@@ -247,15 +377,24 @@ function Invoke-NcWalk {
         $opts.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint   # links are neither followed nor purged
         $deny = $Guard.Deny
         $work = [System.Collections.Generic.Stack[object]]::new()
-        $emptied = [System.Collections.Generic.List[string]]::new()
+        $emptied = [System.Collections.Generic.List[object]]::new()     # folder, and how old it was before the purge
+        $later = [System.Collections.Generic.List[object]]::new()       # recycle bin: $I files, for after their $R
+        $notes = @{ 1 = $null; 2 = 'in use'; 3 = 'no access'; 4 = 'not where its path says (a link on the way)'; 5 = 'failed' }
         $tick = 0
-        if ($IsFile) { $work.Push(@('', -1.0)) } else { $work.Push(@($full, -1.0)) }
+        if ($IsFile) { $work.Push(@('', -1.0, 0.0)) }
+        else {
+            # a folder's age is the newer of created and last written, taken before the purge touches it
+            $root = [System.IO.DirectoryInfo]::new($full)
+            $stamp = $root.LastWriteTimeUtc
+            if ($root.CreationTimeUtc -gt $stamp) { $stamp = $root.CreationTimeUtc }
+            $work.Push(@($full, -1.0, ($now - $stamp).TotalDays))
+        }
 
         while ($work.Count -gt 0) {
             if ($Ctl.Cancel) { break }
             $item = $work.Pop()
             $dir = [string]$item[0]
-            $over = [double]$item[1]     # a recycle-bin age handed down from the top level, or -1
+            $over = [double]$item[1]     # a recycle-bin age handed down from the top level, or -1; item 2 is the folder's own age
             $atRoot = $false
             if ($IsFile) {
                 $one = [System.IO.FileInfo]::new($full)
@@ -274,7 +413,14 @@ function Invoke-NcWalk {
                 }
                 try { $entries = @([System.IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos('*', $opts)) }
                 catch [System.IO.DirectoryNotFoundException] { continue }
-                catch { $Out.Denied = [long]$Out.Denied + 1; continue }
+                catch {
+                    $Out.Denied = [long]$Out.Denied + 1
+                    if ($Mode -eq 'Purge') {
+                        $Out.Skipped = [long]$Out.Skipped + 1
+                        if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add('no access: ' + $dir) }
+                    }
+                    continue
+                }
                 $siblings = $entries
             }
 
@@ -297,7 +443,7 @@ function Invoke-NcWalk {
                 }
             }
 
-            if ($Mode -eq 'Purge' -and $Rule.RemoveDirs -and -not $IsFile -and (-not $atRoot -or -not $KeepRoot)) { $emptied.Add($dir) }
+            if ($Mode -eq 'Purge' -and $Rule.RemoveDirs -and -not $IsFile -and (-not $atRoot -or -not $KeepRoot)) { $emptied.Add([pscustomobject]@{ Path = $dir; Age = [double]$item[2] }) }
 
             foreach ($e in $entries) {
                 $o = $over
@@ -309,7 +455,11 @@ function Invoke-NcWalk {
                     }
                 }
                 if (([int]$e.Attributes -band 16) -ne 0) {
-                    if ($Rule.Recurse) { $work.Push(@($e.FullName, $o)) }
+                    if ($Rule.Recurse) {
+                        $stamp = $e.LastWriteTimeUtc
+                        if ($e.CreationTimeUtc -gt $stamp) { $stamp = $e.CreationTimeUtc }
+                        $work.Push(@($e.FullName, $o, ($now - $stamp).TotalDays))
+                    }
                     continue
                 }
                 if ($atRoot -and $Rule.Keep -and ($Rule.Keep -contains $e.Name)) { continue }
@@ -343,47 +493,45 @@ function Invoke-NcWalk {
 
                 # --- Purge ---
                 $p = $e.FullName
-                $gone = $false
-                $why = $null
-                try {
-                    [System.IO.File]::Delete($p)
-                    $gone = $true
+                if ($born -and $e.Name.StartsWith('$I', $ci)) {
+                    # the note of a thrown-away file goes only after the file itself is gone
+                    $later.Add(@($p, $len, $e.Name.Substring(2)))
+                    continue
                 }
-                catch [System.IO.FileNotFoundException] { }
-                catch [System.IO.DirectoryNotFoundException] { }
-                catch [System.UnauthorizedAccessException] {
-                    $why = 'no access'
-                    if (([int]$e.Attributes -band 1) -ne 0) {
-                        # read-only is an attribute, not a lock: clear it and try once more
-                        try {
-                            [System.IO.File]::SetAttributes($p, [System.IO.FileAttributes]([int]$e.Attributes -band (-bnot 1)))
-                            try { [System.IO.File]::Delete($p); $gone = $true }
-                            catch { [System.IO.File]::SetAttributes($p, $e.Attributes) }
-                        } catch { }
-                    }
-                }
-                catch [System.IO.IOException] { $why = 'in use' }
-                catch { $why = 'failed' }
-                if ($gone) {
+                $code = [NcNative]::Purge($p, $anchorFinal + $p.Substring($stop.Length), $false)
+                if ($code -eq 0) {
                     $Out.Files = [long]$Out.Files + 1
                     $Out.Size = [long]$Out.Size + $len
-                } elseif ($why) {
+                } elseif ($code -ne 1) {
                     $Out.Skipped = [long]$Out.Skipped + 1
                     $Out.SkippedSize = [long]$Out.SkippedSize + $len
-                    if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add($why + ': ' + $p) }
+                    if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add($notes[$code] + ': ' + $p) }
                 }
             }
         }
 
         # Folders the purge left empty go too, deepest first. Never recursive:
-        # a folder that still holds anything stays.
-        if ($Mode -eq 'Purge' -and $emptied.Count -gt 0 -and -not $Ctl.Cancel) {
-            foreach ($d in ($emptied | Sort-Object -Property Length -Descending)) {
-                try {
-                    if (-not $Rule.Recycle -and $MinAgeDays -gt 0 -and ($now - [System.IO.Directory]::GetCreationTimeUtc($d)).TotalDays -lt $MinAgeDays) { continue }
-                    [System.IO.Directory]::Delete($d, $false)
-                    $Out.Dirs = [long]$Out.Dirs + 1
-                } catch { }
+        # a folder that still holds anything stays. A folder that was created
+        # or written to within the age rule stays as well.
+        if ($Mode -eq 'Purge' -and -not $Ctl.Cancel) {
+            foreach ($d in @($emptied | Sort-Object -Property { $_.Path.Length } -Descending)) {
+                if (-not $Rule.Recycle -and $MinAgeDays -gt 0 -and $d.Age -lt $MinAgeDays) { continue }
+                $dp = [string]$d.Path
+                if ([NcNative]::Purge($dp, $anchorFinal + $dp.Substring($stop.Length), $true) -eq 0) { $Out.Dirs = [long]$Out.Dirs + 1 }
+            }
+            foreach ($i in $later) {
+                $kept = $full + '\$R' + $i[2]
+                if ([System.IO.File]::Exists($kept) -or [System.IO.Directory]::Exists($kept)) { continue }
+                $ip = [string]$i[0]
+                $code = [NcNative]::Purge($ip, $anchorFinal + $ip.Substring($stop.Length), $false)
+                if ($code -eq 0) {
+                    $Out.Files = [long]$Out.Files + 1
+                    $Out.Size = [long]$Out.Size + [long]$i[1]
+                } elseif ($code -ne 1) {
+                    $Out.Skipped = [long]$Out.Skipped + 1
+                    $Out.SkippedSize = [long]$Out.SkippedSize + [long]$i[1]
+                    if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add($notes[$code] + ': ' + $ip) }
+                }
             }
         }
         if ($Mode -eq 'Scan') { $Out.N = $num; $Out.B = $byt; $Out.State = 'done' }
@@ -392,7 +540,10 @@ function Invoke-NcWalk {
     catch [System.IO.DirectoryNotFoundException] { if ($Mode -eq 'Scan') { $Out.State = 'done' } }
     catch {
         if ($Mode -eq 'Scan') { $Out.Error = $_.Exception.Message; $Out.State = 'done' }
-        else { [void]$Out.SkipList.Add('failed: ' + $Path + ': ' + $_.Exception.Message) }
+        else {
+            [void]$Out.SkipList.Add('failed: ' + $Path + ': ' + $_.Exception.Message)
+            if ($Mode -eq 'Purge') { $Out.Skipped = [long]$Out.Skipped + 1 }
+        }
     }
 }
 
@@ -429,7 +580,7 @@ function New-NcNode {
     $S.NextId++
     @{ Id = $S.NextId; Kind = $Kind; Label = $Label; Path = $Path; Parent = $Parent; Style = $Style
         Rule = $null; Anchor = ''; Floor = $false; KeepRoot = $true; Browse = $true
-        Children = $null; Stat = $null; Mark = ''; Truncated = $false; AgeDays = 0.0 }
+        Children = $null; Stat = $null; Mark = ''; Sid = ''; Truncated = $false; AgeDays = 0.0 }
 }
 
 function Resolve-NcPaths([string]$Pattern) {
@@ -512,20 +663,51 @@ function Update-NcJobs {
     return $S.Jobs.Count -gt 0
 }
 
-function Get-NcProfiles {
-    # the user profiles of this machine, with who is logged on
-    $loaded = @{}
-    foreach ($k in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { $loaded[$k] = $true }
-    $session = @{}
+function Get-NcActive {
+    # who is here right now: SIDs with a session, and SIDs whose profile is loaded
+    $active = @{ Session = @{}; Loaded = @{} }
+    foreach ($k in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { $active.Loaded[$k] = $true }
     try {
         $names = @{}
         foreach ($p in Get-Process -IncludeUserName -ErrorAction SilentlyContinue) {
             if ($p.SessionId -gt 0 -and $p.UserName) { $names[$p.UserName] = $true }
         }
         foreach ($n in $names.Keys) {
-            try { $session[([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value] = $true } catch { }
+            try { $active.Session[([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value] = $true } catch { }
         }
     } catch { }
+    return $active
+}
+
+function Get-NcMark($Active, [string]$Sid) {
+    if ($Active.Session[$Sid]) { return 'logged on' }
+    if ($Active.Loaded[$Sid]) { return 'profile in use' }
+    return ''
+}
+
+function Set-NcFloor($Node) {
+    $Node.Floor = $true
+    if ($Node.Children) { foreach ($c in $Node.Children) { Set-NcFloor $c } }
+}
+
+function Update-NcLoggedOn {
+    # Before a purge: someone may have logged on since the count. Their files
+    # younger than a day stay. Returns the names of those users.
+    $active = Get-NcActive
+    $arrived = @()
+    foreach ($n in $S.Root.Children) {
+        if (-not $n.Sid) { continue }
+        $mark = Get-NcMark $active $n.Sid
+        if (-not $mark) { continue }       # someone who left keeps mark and floor until the next count
+        if (-not $n.Floor) { Set-NcFloor $n; $arrived += $n.Label }
+        $n.Mark = $mark
+    }
+    return $arrived
+}
+
+function Get-NcProfiles {
+    # the user profiles of this machine, with who is logged on
+    $active = Get-NcActive
     $list = @()
     $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     foreach ($k in Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue) {
@@ -536,9 +718,7 @@ function Get-NcProfiles {
         $dir = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
         $name = Get-NcAccount $sid
         if (-not $name) { $name = (Split-Path -Leaf $dir) + ' (account gone)' }
-        $mark = ''
-        if ($session[$sid]) { $mark = 'logged on' } elseif ($loaded[$sid]) { $mark = 'profile in use' }
-        $list += @{ Sid = $sid; Dir = $dir; Name = $name; Mark = $mark }
+        $list += @{ Sid = $sid; Dir = $dir; Name = $name; Mark = (Get-NcMark $active $sid) }
     }
     return $list | Sort-Object { $_.Name }
 }
@@ -550,6 +730,23 @@ function Get-NcAccount([string]$Sid) {
         if ($name.StartsWith($local, [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring($local.Length) }
         return $name
     } catch { return $null }
+}
+
+function Get-NcDbFolders($Properties) {
+    # the folders of one database from its entry in Active Directory: where its
+    # .edb is, its log folder and its system folder; each on its own, so a
+    # database without an .edb path still gives its log and system folders
+    $folders = @()
+    $edb = [string]($Properties[$NcRules.Exchange.DbFile.ToLowerInvariant()] | Select-Object -First 1)
+    if ($edb) {
+        $d = [System.IO.Path]::GetDirectoryName($edb)
+        if ($d) { $folders += $d.TrimEnd('\') }
+    }
+    foreach ($a in $NcRules.Exchange.DbFolders) {
+        $f = [string]($Properties[$a.ToLowerInvariant()] | Select-Object -First 1)
+        if ($f) { $folders += $f.TrimEnd('\') }
+    }
+    return $folders
 }
 
 function Get-NcExchange {
@@ -567,18 +764,16 @@ function Get-NcExchange {
             foreach ($a in @($NcRules.Exchange.DbFile) + $NcRules.Exchange.DbFolders) { [void]$searcher.PropertiesToLoad.Add($a) }
             $folders = @{}
             $count = 0
+            $blank = 0
             foreach ($hit in $searcher.FindAll()) {
-                $edb = [string]($hit.Properties[$NcRules.Exchange.DbFile.ToLowerInvariant()] | Select-Object -First 1)
-                if (-not $edb) { continue }
                 $count++
-                $folders[[System.IO.Path]::GetDirectoryName($edb).TrimEnd('\')] = $true
-                foreach ($a in $NcRules.Exchange.DbFolders) {
-                    $f = [string]($hit.Properties[$a.ToLowerInvariant()] | Select-Object -First 1)
-                    if ($f) { $folders[$f.TrimEnd('\')] = $true }
-                }
+                $mine = @(Get-NcDbFolders $hit.Properties)
+                if ($mine.Count -eq 0) { $blank++ }
+                foreach ($f in $mine) { $folders[$f] = $true }
             }
-            # No database found is not the same as no database: only a list we could read counts.
-            if ($count -gt 0) { $x.Known = $true; $x.Databases = @($folders.Keys) }
+            # No database found is not the same as no database: only a list we
+            # could read counts, and a database that names no folder is unknown.
+            if ($count -gt 0 -and $blank -eq 0) { $x.Known = $true; $x.Databases = @($folders.Keys) }
         }
     } catch { }
     $dirs = @{}
@@ -738,6 +933,7 @@ function Build-NcTree {
     foreach ($p in $profiles) {
         $user = New-NcNode -Kind 'Group' -Label $p.Name -Path $p.Dir -Parent $root -Style 'User'
         $user.Mark = $p.Mark
+        $user.Sid = $p.Sid
         $user.Floor = [bool]$p.Mark
         $kids = [System.Collections.Generic.List[object]]::new()
         $user.Children = $kids
@@ -1220,6 +1416,8 @@ function Open-NcNode($Node) {
 function Invoke-NcPurge {
     # p: one confirmation with the total, then the purge, then what was skipped
     if ($S.Sel.Count -eq 0) { Set-NcMsg 'nothing selected: Space selects the line under the cursor'; return }
+    if ($S.NoPurge) { Set-NcMsg ('purging is not possible here: ' + $S.NoPurge) 'Err'; return }
+    [void](Update-NcLoggedOn)        # the totals below already keep a newcomer's young files
     $tot = Get-NcSelected
     if ($tot[2]) { Set-NcMsg ('still counting' + $G.Ell + ' one moment') 'Gold'; return }
     if ($tot[0] -eq 0) { Set-NcMsg 'nothing to purge in the selection'; return }
@@ -1247,10 +1445,13 @@ function Invoke-NcPurge {
     $lines.Add((Format-NcLine @(('  Purge {0} in {1}?' -f (Format-NcSize $tot[1]), (Format-NcMany $tot[0] 'file')), 'Err') ''))
     $lines.Add((Format-NcLine @('  This is permanent: nothing goes to the recycle bin. Files in use are skipped and counted.', 'Hint') ''))
     Complete-NcFrame $lines @('', 'Hint') 'y purge   any other key: back'
+    # Only a key pressed after the question is on the screen answers it.
+    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
     while (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 25; if (Test-NcResize) { $S.Prev = @(); return } }
     $k = [Console]::ReadKey($true)
     $S.Prev = @()
     if ($k.KeyChar -ne 'y' -and $k.KeyChar -ne 'Y') { Set-NcMsg 'nothing purged'; return }
+    [void](Update-NcLoggedOn)        # once more, right before the purge
 
     # --- the purge ---
     $report = New-NcReport
@@ -1349,6 +1550,7 @@ function Start-NcScreen {
         [Console]::Out.Write($G.Esc + '[?1049h' + $G.Esc + '[?25l' + $G.Esc + '[?7l')
         [void](Test-NcResize)
         Write-NcFrame @((Format-NcLine @(' nclean', 'Sys', ('   looking around' + $G.Ell), 'Hint') ''))
+        try { Initialize-NcNative } catch { $S.NoPurge = $_.Exception.Message }
         Build-NcTree
         $dirty = $true
         $wasBusy = $true

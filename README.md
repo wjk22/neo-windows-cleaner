@@ -2,13 +2,23 @@
 
 See what temp files, caches and recycle bins take up on a Windows machine, and purge what you select. One PowerShell 7 script, no modules, for any Windows machine: a desktop, an RDP server, a mail server.
 
+## Install
+
 ```
-pwsh -File nclean.ps1
+git clone https://github.com/wjk22/neo-windows-cleaner
+cd neo-windows-cleaner
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-- **PowerShell 7** is required (`winget install Microsoft.PowerShell`).
+`install.ps1` runs under Windows PowerShell 5.1. It shows what it will do and asks once. Then it installs PowerShell 7 if it is missing (`winget install Microsoft.PowerShell`), copies nclean to `C:\Program Files\nclean` and puts the `nclean` command on the PATH of the computer. After that, open a new console and type `nclean`.
+
+`install.ps1 -Uninstall` removes nclean and its PATH entry again.
+
+You can also run the script without installing it: `pwsh -File nclean.ps1` from a local folder. From a mapped network drive that doesn't work, because the elevated console does not see the drive; install it instead.
+
+- **PowerShell 7** is required.
 - **Administrator rights** are required. Started without them, nclean asks for elevation once.
-- `nclean.ps1 -List` prints the overview as plain text and purges nothing. The same happens when the output is redirected or the console cannot do full screen.
+- `nclean -List` prints the overview as plain text and purges nothing. The same happens when the output is redirected or the console cannot do full screen.
 
 ## The screen
 
@@ -48,8 +58,9 @@ Selecting a line selects everything in it. Open it and press Space on one of its
 - **It never touches user data.** Documents, Desktop, Downloads, Pictures, Music, Videos, Favorites and OneDrive folders are never entered. Of a browser profile, only the cache folders are looked at: no bookmarks, passwords, history or settings. Outlook's and Office's folders inside `INetCache` are left alone, because people work on attachments and drafts there.
 - **It never forces anything.** A file that is in use is skipped and counted, and listed after the purge. The only thing nclean changes on a file is a read-only attribute.
 - **It never follows links.** Junctions, symbolic links and cloud placeholders are neither followed nor purged, and a folder that is itself a link is left alone.
-- **Younger than a day stays** where someone may be working right now, whatever the age filter says: for users who are logged on (or whose profile is in use), `C:\Windows\Temp`, `C:\Windows\SystemTemp`, the service accounts' temp folders, the `.tmp` search and the Exchange logs. These lines show `>1d`. In a recycle bin, age counts from when a file was thrown away.
-- **It never removes a folder that still holds anything.** Folders a purge leaves empty are removed in temp folders; in cache folders they stay.
+- **It never trusts a path twice.** A user owns their own Temp and could swap a folder for a link while nclean is at work. So for every file and folder it purges, nclean opens that object itself, asks Windows through the open handle where it really is, and removes that same object only if it is exactly where its path says.
+- **Younger than a day stays** where someone may be working right now, whatever the age filter says: for users who are logged on (or whose profile is in use), `C:\Windows\Temp`, `C:\Windows\SystemTemp`, the Windows Update downloads, the service accounts' temp folders, the `.tmp` search and the Exchange logs. These lines show `>1d`. Who is logged on is checked again right before a purge. In a recycle bin, age counts from when a file was thrown away.
+- **It never removes a folder that still holds anything.** Folders a purge leaves empty are removed in temp folders, unless they were created or written to within the age rule; in cache folders they stay.
 
 ## Exchange
 
@@ -60,7 +71,7 @@ On a server with Exchange installed, the line *Exchange logs* covers:
 
 "Older than a month" is the usual age filter on a mail server.
 
-**nclean never touches the database transaction logs.** Those are the `*.log` files of the mailbox databases. Only a successful backup truncates them, and removing them by hand can make a database unrecoverable. nclean reads every database's file and log folder from Active Directory (where `Get-MailboxDatabase` reads `EdbFilePath` and `LogFolderPath` from) and never enters those folders. If it cannot read them, it leaves the whole Exchange line out rather than guess, and says so. As a second guard, any folder that holds database files (`*.edb`, `*.chk`, `*.jrs`) is skipped whole.
+**nclean never touches the database transaction logs.** Those are the `*.log` files of the mailbox databases. Only a successful backup truncates them, and removing them by hand can make a database unrecoverable. nclean reads every database's file, log folder and system folder from Active Directory (where `Get-MailboxDatabase` reads `EdbFilePath` and `LogFolderPath` from) and never enters those folders. If it cannot read them, or a database names no folder at all, it leaves the whole Exchange line out rather than guess, and says so. As a second guard, any folder that holds database files (`*.edb`, `*.chk`, `*.jrs`) is skipped whole.
 
 ## Colours
 
@@ -69,6 +80,10 @@ nclean uses the wjk-classic palette in truecolour, falls back to plain ANSI colo
 ## The rules
 
 All paths, patterns, exclusions and age rules are in one block near the top of `nclean.ps1` ("Part 2: the rules").
+
+## Version
+
+`MAJOR.MINOR.n`: `MAJOR.MINOR` is in the file `VERSION`, and `n` counts the commits since `VERSION` last changed. nclean shows it in the top left corner.
 
 ## License
 
