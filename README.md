@@ -10,7 +10,9 @@ cd neo-windows-cleaner
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-`install.ps1` runs under Windows PowerShell 5.1. It shows what it will do and asks once. Then it installs PowerShell 7 if it is missing (`winget install Microsoft.PowerShell`), copies nclean to `C:\Program Files\nclean` and puts the `nclean` command on the PATH of the computer. After that, open a new console and type `nclean`.
+`install.ps1` runs under Windows PowerShell 5.1. It shows what it will do, asks once, and asks for administrator rights once. Then it installs PowerShell 7 if it is missing, copies nclean to `C:\Program Files\nclean` and puts the `nclean` command on the PATH of the computer. After that, open a new console and type `nclean`.
+
+PowerShell 7 comes from winget where winget is there. Otherwise, as on Windows Server 2019 and 2022, `install.ps1` downloads the MSI of Microsoft's current long-term release from github.com/PowerShell, checks that it is signed by Microsoft, and installs it.
 
 `install.ps1 -Uninstall` removes nclean and its PATH entry again.
 
@@ -18,7 +20,8 @@ You can also run the script without installing it: `pwsh -File nclean.ps1` from 
 
 - **PowerShell 7** is required.
 - **Administrator rights** are required. Started without them, nclean asks for elevation once.
-- `nclean -List` prints the overview as plain text and purges nothing. The same happens when the output is redirected or the console cannot do full screen.
+- `nclean -Log` (or `-l`) writes `nclean-YYYY-MM-DD-HHMM-log.md` into the folder nclean was started from: machine, user, version, and for every purge the age filter, each line with its totals, every skipped file with its reason and every purged file. If the log cannot be written there, nclean shows everything but purges nothing.
+- `nclean -List` (or `-li`) prints the overview as plain text and purges nothing. The same happens when the output is redirected or the console cannot do full screen.
 
 ## The screen
 
@@ -58,7 +61,8 @@ Selecting a line selects everything in it. Open it and press Space on one of its
 - **It never touches user data.** Documents, Desktop, Downloads, Pictures, Music, Videos, Favorites and OneDrive folders are never entered. Of a browser profile, only the cache folders are looked at: no bookmarks, passwords, history or settings. Outlook's and Office's folders inside `INetCache` are left alone, because people work on attachments and drafts there.
 - **It never forces anything.** A file that is in use is skipped and counted, and listed after the purge. The only thing nclean changes on a file is a read-only attribute.
 - **It never follows links.** Junctions, symbolic links and cloud placeholders are neither followed nor purged, and a folder that is itself a link is left alone.
-- **It never trusts a path twice.** A user owns their own Temp and could swap a folder for a link while nclean is at work. So for every file and folder it purges, nclean opens that object itself, asks Windows through the open handle where it really is, and removes that same object only if it is exactly where its path says.
+- **It never trusts a path twice.** A user owns their own Temp and could swap a folder for a link while nclean is at work. So for every file and folder it purges, nclean opens that object itself, asks Windows through the open handle where it really is, and removes that same object only if it is exactly where its path says. A link it meets is named in the list of skipped files as "not where its path says".
+- **A file written to since it was counted stays.** The purge reads the file's times through the same handle and keeps it if it was written to after the line was counted, or is younger than the age rule. In a recycle bin, the age still counts from when a file was thrown away.
 - **Younger than a day stays** where someone may be working right now, whatever the age filter says: for users who are logged on (or whose profile is in use), `C:\Windows\Temp`, `C:\Windows\SystemTemp`, the Windows Update downloads, the service accounts' temp folders, the `.tmp` search and the Exchange logs. These lines show `>1d`. Who is logged on is checked again right before a purge. In a recycle bin, age counts from when a file was thrown away.
 - **It never removes a folder that still holds anything.** Folders a purge leaves empty are removed in temp folders, unless they were created or written to within the age rule; in cache folders they stay.
 

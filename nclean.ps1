@@ -11,8 +11,12 @@
   Needs PowerShell 7, and administrator rights, which it asks for once.
   User data (Documents, Desktop, Downloads, browser profiles) is never touched.
 
+.PARAMETER Log
+  Alias -l. Write nclean-YYYY-MM-DD-HHMM-log.md into the folder nclean was
+  started from: every purge, every purged file and every skipped one.
+
 .PARAMETER List
-  Print the overview as plain text and exit. Nothing is purged.
+  Print the overview as plain text and exit (-li for short). Nothing is purged.
 
 .EXAMPLE
   .\nclean.ps1
@@ -20,12 +24,14 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
+    [Alias('l')][switch]$Log,
     [switch]$List,
-    [switch]$Elevated   # set by nclean itself when it restarts as administrator
+    [switch]$Elevated,      # set by nclean itself when it restarts as administrator
+    [string]$StartDir       # likewise: the folder it was started from, where the log goes
 )
 
 # MAJOR.MINOR is in the file VERSION; the last number counts the commits since VERSION last changed.
-$NcVersion = '0.1.1'
+$NcVersion = '0.1.2'
 
 # ============================================================================
 # Part 1: start. PowerShell 7 is required; administrator rights are asked for
@@ -35,6 +41,30 @@ $NcVersion = '0.1.1'
 if (-not $IsWindows) {
     Write-Host 'nclean is for Windows.'
     exit 1
+}
+
+function Get-NcHere {
+    # the folder nclean was started from
+    return (Get-Location -PSProvider FileSystem).ProviderPath
+}
+
+function Get-NcUncPath([string]$Path) {
+    # A mapped network drive is not there in the elevated console; its \\server\share is.
+    $root = [System.IO.Path]::GetPathRoot($Path)
+    if ($root -notmatch '^[A-Za-z]:\\$') { return $Path }
+    if ([System.IO.DriveInfo]::new($root).DriveType -ne [System.IO.DriveType]::Network) { return $Path }
+    $remote = [string](Get-PSDrive -Name $root.Substring(0, 1) -ErrorAction SilentlyContinue).DisplayRoot
+    if (-not $remote.StartsWith('\\')) {
+        $remote = [string](Get-ItemProperty -LiteralPath ('HKCU:\Network\' + $root.Substring(0, 1)) -ErrorAction SilentlyContinue).RemotePath
+    }
+    if (-not $remote.StartsWith('\\')) { return $Path }
+    return ($remote.TrimEnd('\') + '\' + $Path.Substring(3)).TrimEnd('\')
+}
+
+function Format-NcArg([string]$Text) {
+    # one quoted argument; a backslash before the closing quote would escape it
+    if ($Text.EndsWith('\')) { $Text += '\' }
+    return '"' + $Text + '"'
 }
 
 # Full screen needs a real console that understands VT; otherwise the overview is printed.
@@ -55,12 +85,20 @@ if (-not $NcIsAdmin) {
     }
     try {
         $line = '-NoLogo -NoProfile -ExecutionPolicy {0} -File "{1}" -Elevated' -f (Get-ExecutionPolicy), $PSCommandPath
+        # The elevated console starts in System32: the start folder goes along, fixed now.
+        if ($Log) { $line += ' -Log -StartDir ' + (Format-NcArg (Get-NcUncPath (Get-NcHere))) }
         Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $line
         exit 0
     } catch {
         Write-Host 'nclean needs administrator rights, and the elevation was not granted.'
         exit 1
     }
+}
+
+# where the log goes, if one is asked for
+$NcLogDir = $null
+if ($Log -and -not $NcPlain) {
+    if ($StartDir) { $NcLogDir = $StartDir } else { $NcLogDir = Get-NcHere }
 }
 
 # ============================================================================
@@ -205,7 +243,9 @@ $NcAges = [double[]](0, $NcRules.FloorDays, 7, 30)
 # target), asks Windows through that handle where the object really is, and
 # removes that same object only if it is exactly where its path says, counted
 # from the line's anchor: a folder the user cannot swap (the profile folder,
-# or the parent of a system folder).
+# or the parent of a system folder). Through the same handle it reads the
+# file's times: a file written to since it was counted, or younger than the
+# age rule, stays. In a recycle bin the age comes from the $I file instead.
 # ============================================================================
 
 $NcNativeSource = @'
@@ -261,10 +301,12 @@ public static class NcNative
         }
     }
 
-    // Opens the file or folder itself, checks through the handle that it is where its path says,
-    // and removes that same object. A folder goes only when it is empty.
-    // 0 purged, 1 gone already, 2 in use, 3 no access, 4 not where its path says, 5 failed, 6 folder not empty
-    public static int Purge(string path, string expected, bool folder)
+    // Opens the file or folder itself, checks through the handle that it is where its path says
+    // and, for a file, that it was not written to after notAfter (a FILETIME), and removes that
+    // same object. A folder goes only when it is empty.
+    // 0 purged, 1 gone already, 2 in use, 3 no access, 4 not where its path says, 5 failed,
+    // 6 folder not empty, 7 written to since it was counted
+    public static int Purge(string path, string expected, bool folder, long notAfter)
     {
         // DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
         using (var handle = CreateFileW(@"\\?\" + path, 0x10000 | 0x80 | 0x100, ShareAll, IntPtr.Zero, 3, Folders | TheLink, IntPtr.Zero))
@@ -280,6 +322,7 @@ public static class NcNative
             if (((info.Attributes & 0x10) != 0) != folder) return 4;         // a folder where a file was, or the other way round
             string final = Final(handle);
             if (final == null || !string.Equals(final, expected, StringComparison.OrdinalIgnoreCase)) return 4;
+            if (!folder && Math.Max(info.Created, info.Written) > notAfter) return 7;
 
             bool readOnly = (info.Attributes & 1) != 0;                      // an attribute, not a lock: cleared for the purge
             if (readOnly)
@@ -320,9 +363,11 @@ function Invoke-NcWalk {
         [bool]$KeepRoot,        # Purge: the folder itself stays even when empty
         [hashtable]$Guard,      # Above, Inside, Exclude (lists of paths) and Deny (a set)
         [hashtable]$Out,        # the result, shared with the screen
-        [hashtable]$Ctl         # Cancel
+        [hashtable]$Ctl,        # Cancel
+        [datetime]$CountedAt    # Purge: when the line was counted; a file written to after that stays
     )
     $ci = [System.StringComparison]::OrdinalIgnoreCase
+    $moved = 'not where its path says (a link)'
     $within = { param($child, $parent) $child.Equals($parent, $ci) -or $child.StartsWith($parent + '\', $ci) }
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
@@ -337,11 +382,12 @@ function Invoke-NcWalk {
         foreach ($p in $Guard.Inside) { if (& $within $full $p) { $refuse = 'user data' } }
         foreach ($p in $Guard.Exclude) { if (& $within $full $p) { $refuse = 'a mail database' } }
         $stop = [System.IO.Path]::GetFullPath($Anchor).TrimEnd('\')
+        $linkAt = $null
         if (-not $refuse -and -not (& $within $full $stop)) { $refuse = 'outside its line' }
         if (-not $refuse) {
             $probe = $full
             while ($probe -and $probe.Length -gt $stop.Length) {
-                if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; break }
+                if (([int][System.IO.File]::GetAttributes($probe) -band 0x400) -ne 0) { $refuse = 'a link: ' + $probe; $linkAt = $probe; break }
                 $probe = [System.IO.Path]::GetDirectoryName($probe)
             }
         }
@@ -358,13 +404,19 @@ function Invoke-NcWalk {
         if ($refuse) {
             if ($Mode -eq 'Scan') { $Out.Error = 'left alone: ' + $refuse; $Out.State = 'done' }
             else {
-                [void]$Out.SkipList.Add('left alone, ' + $refuse + ': ' + $full)
+                if ($linkAt) { [void]$Out.SkipList.Add($moved + ': ' + $linkAt) }
+                else { [void]$Out.SkipList.Add('left alone, ' + $refuse + ': ' + $full) }
                 if ($Mode -eq 'Purge') { $Out.Skipped = [long]$Out.Skipped + 1 }
             }
             return
         }
 
         $now = [DateTime]::UtcNow
+        # Purge: a file must not have been written to after these, read through its own handle
+        $counted = $now
+        if ($CountedAt -gt [datetime]::MinValue -and $CountedAt.ToUniversalTime() -lt $now) { $counted = $CountedAt.ToUniversalTime() }
+        $cutBin = $counted.ToFileTimeUtc()                                            # recycle bin: age from $I
+        $cutFile = [Math]::Min($cutBin, $now.AddDays(-$MinAgeDays).ToFileTimeUtc())   # everything else: the age rule too
         $buckets = 0
         if ($Ages) { $buckets = $Ages.Length }
         $num = [long[]]::new($buckets)
@@ -374,12 +426,12 @@ function Invoke-NcWalk {
         $opts = [System.IO.EnumerationOptions]::new()
         $opts.RecurseSubdirectories = $false
         $opts.IgnoreInaccessible = $false
-        $opts.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint   # links are neither followed nor purged
+        $opts.AttributesToSkip = [System.IO.FileAttributes]::None   # links are seen, so a purge can name them; never followed or purged
         $deny = $Guard.Deny
         $work = [System.Collections.Generic.Stack[object]]::new()
         $emptied = [System.Collections.Generic.List[object]]::new()     # folder, and how old it was before the purge
         $later = [System.Collections.Generic.List[object]]::new()       # recycle bin: $I files, for after their $R
-        $notes = @{ 1 = $null; 2 = 'in use'; 3 = 'no access'; 4 = 'not where its path says (a link on the way)'; 5 = 'failed' }
+        $notes = @{ 1 = $null; 2 = 'in use'; 3 = 'no access'; 4 = $moved; 5 = 'failed'; 7 = 'written to since it was counted' }
         $tick = 0
         if ($IsFile) { $work.Push(@('', -1.0, 0.0)) }
         else {
@@ -437,7 +489,7 @@ function Invoke-NcWalk {
                 $born = @{}
                 foreach ($s in $entries) {
                     $n = $s.Name
-                    if ($n.Length -gt 2 -and $n.StartsWith('$I', $ci) -and ([int]$s.Attributes -band 16) -eq 0) {
+                    if ($n.Length -gt 2 -and $n.StartsWith('$I', $ci) -and ([int]$s.Attributes -band 0x410) -eq 0) {
                         $born[$n.Substring(2)] = ($now - $s.CreationTimeUtc).TotalDays
                     }
                 }
@@ -446,6 +498,14 @@ function Invoke-NcWalk {
             if ($Mode -eq 'Purge' -and $Rule.RemoveDirs -and -not $IsFile -and (-not $atRoot -or -not $KeepRoot)) { $emptied.Add([pscustomobject]@{ Path = $dir; Age = [double]$item[2] }) }
 
             foreach ($e in $entries) {
+                if (([int]$e.Attributes -band 0x400) -ne 0) {
+                    # a link: never followed, never purged; a purge names it
+                    if ($Mode -eq 'Purge') {
+                        $Out.Skipped = [long]$Out.Skipped + 1
+                        if ($Out.SkipList.Count -lt $Out.Cap) { [void]$Out.SkipList.Add($moved + ': ' + $e.FullName) }
+                    }
+                    continue
+                }
                 $o = $over
                 if ($born) {
                     $n = $e.Name
@@ -498,10 +558,13 @@ function Invoke-NcWalk {
                     $later.Add(@($p, $len, $e.Name.Substring(2)))
                     continue
                 }
-                $code = [NcNative]::Purge($p, $anchorFinal + $p.Substring($stop.Length), $false)
+                $cut = $cutFile
+                if ($o -ge 0) { $cut = $cutBin }
+                $code = [NcNative]::Purge($p, $anchorFinal + $p.Substring($stop.Length), $false, $cut)
                 if ($code -eq 0) {
                     $Out.Files = [long]$Out.Files + 1
                     $Out.Size = [long]$Out.Size + $len
+                    if ($null -ne $Out.PurgedList) { [void]$Out.PurgedList.Add(@($len, $p)) }
                 } elseif ($code -ne 1) {
                     $Out.Skipped = [long]$Out.Skipped + 1
                     $Out.SkippedSize = [long]$Out.SkippedSize + $len
@@ -517,16 +580,17 @@ function Invoke-NcWalk {
             foreach ($d in @($emptied | Sort-Object -Property { $_.Path.Length } -Descending)) {
                 if (-not $Rule.Recycle -and $MinAgeDays -gt 0 -and $d.Age -lt $MinAgeDays) { continue }
                 $dp = [string]$d.Path
-                if ([NcNative]::Purge($dp, $anchorFinal + $dp.Substring($stop.Length), $true) -eq 0) { $Out.Dirs = [long]$Out.Dirs + 1 }
+                if ([NcNative]::Purge($dp, $anchorFinal + $dp.Substring($stop.Length), $true, [long]::MaxValue) -eq 0) { $Out.Dirs = [long]$Out.Dirs + 1 }
             }
             foreach ($i in $later) {
                 $kept = $full + '\$R' + $i[2]
                 if ([System.IO.File]::Exists($kept) -or [System.IO.Directory]::Exists($kept)) { continue }
                 $ip = [string]$i[0]
-                $code = [NcNative]::Purge($ip, $anchorFinal + $ip.Substring($stop.Length), $false)
+                $code = [NcNative]::Purge($ip, $anchorFinal + $ip.Substring($stop.Length), $false, $cutBin)
                 if ($code -eq 0) {
                     $Out.Files = [long]$Out.Files + 1
                     $Out.Size = [long]$Out.Size + [long]$i[1]
+                    if ($null -ne $Out.PurgedList) { [void]$Out.PurgedList.Add(@([long]$i[1], $ip)) }
                 } elseif ($code -ne 1) {
                     $Out.Skipped = [long]$Out.Skipped + 1
                     $Out.SkippedSize = [long]$Out.SkippedSize + [long]$i[1]
@@ -566,13 +630,18 @@ $S.ListOpts.IgnoreInaccessible = $true
 function Expand-NcPath([string]$Text) { [Environment]::ExpandEnvironmentVariables($Text) }
 
 function New-NcOut {
-    @{ State = 'wait'; N = [long[]]::new($NcAges.Length); B = [long[]]::new($NcAges.Length); Denied = 0L; Guarded = 0L; Error = $null }
+    # Started: when the counting began; a purge keeps files written to after it
+    @{ State = 'wait'; N = [long[]]::new($NcAges.Length); B = [long[]]::new($NcAges.Length); Denied = 0L; Guarded = 0L; Error = $null
+        Started = [DateTime]::UtcNow }
 }
 
-function New-NcReport {
-    @{ State = 'wait'; Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Denied = 0L; Guarded = 0L; Cap = 100000
+function New-NcReport([bool]$KeepPurged) {
+    $r = @{ State = 'wait'; Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Denied = 0L; Guarded = 0L; Cap = 100000
         Lines = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
-        SkipList = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new()) }
+        SkipList = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+        PurgedList = $null }
+    if ($KeepPurged) { $r.PurgedList = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new()) }
+    return $r
 }
 
 function New-NcNode {
@@ -631,7 +700,7 @@ function Get-NcWalk($Node, [string]$Mode, $Out) {
     if ($null -eq $Out) { $Out = $Node.Stat }
     @{ Path = $Node.Path; IsFile = ($Node.Kind -eq 'File'); Rule = $Node.Rule; Anchor = $Node.Anchor; Mode = $Mode
         MinAgeDays = $NcAges[(Get-NcAgeIndex $Node)]; Ages = $NcAges; KeepRoot = $Node.KeepRoot
-        Guard = $S.Guard; Out = $Out; Ctl = $S.Ctl }
+        Guard = $S.Guard; Out = $Out; Ctl = $S.Ctl; CountedAt = $Node.Stat.Started }
 }
 
 function Start-NcWork([object[]]$Batches, [object[]]$Outs) {
@@ -1454,16 +1523,14 @@ function Invoke-NcPurge {
     [void](Update-NcLoggedOn)        # once more, right before the purge
 
     # --- the purge ---
-    $report = New-NcReport
-    $leaves = [System.Collections.Generic.List[object]]::new()
-    foreach ($n in $chosen) { Get-NcLeaves $n $leaves }
-    $ctl = @{ Cancel = $false }
-    $walks = @(foreach ($n in $leaves) { $w = Get-NcWalk $n 'Purge' $report; $w.Ctl = $ctl; $w })
-    $S.Ctl.Cancel = $true        # the counting stops: its numbers are about to be wrong
-    $job = Start-NcWork @(, $walks) @($report)
+    $filter = Get-NcAgeText ([Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age]))
+    $run = Start-NcPurge $chosen
+    $parts = $run.Parts; $job = $run.Job; $ctl = $run.Ctl
+    $report = @{ Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Guarded = 0L }
     $stopped = $false
     while ($job.State -eq 'Running' -or $job.State -eq 'NotStarted') {
         [void](Test-NcResize)
+        $report = Get-NcTotals $parts
         $lines = [System.Collections.Generic.List[string]]::new()
         $lines.Add((Get-NcStatusBar ''))
         $lines.Add((Format-NcLine @((' purging' + $G.Ell), 'Gold') ''))
@@ -1478,15 +1545,137 @@ function Invoke-NcPurge {
         } else { Start-Sleep -Milliseconds 80 }
     }
     [void](Update-NcJobs)
+    $report = Get-NcTotals $parts
     $S.Sel = @{}; $S.Partial = @{}
     $what = 'purged {0} in {1}' -f (Format-NcSize $report.Size), (Format-NcMany $report.Files 'file')
     if ($report.Dirs -gt 0) { $what += ', {0}' -f (Format-NcMany $report.Dirs 'empty folder') }
     $what += '   skipped {0} ({1})' -f (Format-NcMany $report.Skipped 'file'), (Format-NcSize $report.SkippedSize)
     if ($report.Guarded -gt 0) { $what += '   {0} with database files left alone' -f (Format-NcMany $report.Guarded 'folder') }
     if ($stopped) { $what += '   stopped early' }
+    $logged = Write-NcLogPurge $parts $report $filter $stopped
     Show-NcPager $what $report 'skipped' $null
     Reset-NcTree
-    Set-NcMsg $what 'Sel'
+    if ($logged) { Set-NcMsg $logged 'Err' } else { Set-NcMsg $what 'Sel' }
+}
+
+function Start-NcPurge($Chosen) {
+    # The purge itself, without the screen: one report per chosen line, so the
+    # log can say what each line gave. Runs in the background; returns the parts,
+    # the job and the switch that stops it.
+    $ctl = @{ Cancel = $false }
+    $parts = @(foreach ($n in $Chosen) { @{ Node = $n; Report = (New-NcReport ([bool]$S.LogFile)); Age = (Get-NcAgeText (Get-NcAgeIndex $n)) } })
+    $walks = [System.Collections.Generic.List[object]]::new()
+    foreach ($part in $parts) {
+        $leaves = [System.Collections.Generic.List[object]]::new()
+        Get-NcLeaves $part.Node $leaves
+        foreach ($leaf in $leaves) { $w = Get-NcWalk $leaf 'Purge' $part.Report; $w.Ctl = $ctl; $walks.Add($w) }
+    }
+    $S.Ctl.Cancel = $true        # the counting stops: its numbers are about to be wrong
+    $job = Start-NcWork @(, $walks.ToArray()) @($parts | ForEach-Object { $_.Report })
+    return @{ Parts = $parts; Job = $job; Ctl = $ctl }
+}
+
+function Get-NcTotals($Parts) {
+    # the reports of all chosen lines added up, skipped files from all of them
+    $t = @{ Files = 0L; Size = 0L; Skipped = 0L; SkippedSize = 0L; Dirs = 0L; Guarded = 0L
+        SkipList = [System.Collections.ArrayList]::new() }
+    foreach ($part in $Parts) {
+        $r = $part.Report
+        foreach ($k in 'Files', 'Size', 'Skipped', 'SkippedSize', 'Dirs', 'Guarded') { $t[$k] += [long]$r[$k] }
+        $t.SkipList.AddRange(@($r.SkipList.ToArray()))
+    }
+    return $t
+}
+
+# ============================================================================
+# The log (-Log): one Markdown file per run, in the folder nclean was started
+# from. A purge is not possible when the log cannot be written.
+# ============================================================================
+
+function Open-NcLog {
+    if (-not $NcLogDir) { return }
+    try {
+        $stamp = (Get-Date).ToString('yyyy-MM-dd-HHmm', $S.Inv)
+        $path = [System.IO.Path]::Combine($NcLogDir, ('nclean-{0}-log.md' -f $stamp))
+        for ($i = 2; [System.IO.File]::Exists($path); $i++) { $path = [System.IO.Path]::Combine($NcLogDir, ('nclean-{0}-{1}-log.md' -f $stamp, $i)) }
+        $text = [System.Text.StringBuilder]::new()
+        [void]$text.AppendLine('# nclean log').AppendLine()
+        [void]$text.AppendLine('- Machine: ' + $env:COMPUTERNAME)
+        [void]$text.AppendLine('- User: ' + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        [void]$text.AppendLine('- Version: nclean ' + $NcVersion)
+        [void]$text.AppendLine('- Started: ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', $S.Inv))
+        [void]$text.AppendLine('- Age filter at start: ' + (Get-NcAgeText ([Array]::IndexOf($NcAges, [double]$NcRules.AgeFilters[$S.Age]))))
+        [System.IO.File]::WriteAllText($path, $text.ToString(), [System.Text.UTF8Encoding]::new($false))
+        $S.LogFile = $path
+        $S.LogPurges = 0
+        Set-NcMsg ('log: ' + $path)
+    } catch {
+        $S.NoPurge = 'the log cannot be written in ' + $NcLogDir + ' (' + $_.Exception.Message + ')'
+        Set-NcMsg ('purging is not possible here: ' + $S.NoPurge) 'Err'
+    }
+}
+
+function Get-NcLineName($Node) {
+    $name = $Node.Label.TrimEnd('\')
+    $p = $Node.Parent
+    while ($p -and $p.Parent) { $name = $p.Label.TrimEnd('\') + ' > ' + $name; $p = $p.Parent }
+    return $name
+}
+
+function Write-NcLogPurge($Parts, $Total, [string]$Filter, [bool]$Stopped) {
+    # returns a message when the log could not be written, otherwise nothing
+    if (-not $S.LogFile) { return $null }
+    $S.LogPurges++
+    $cell = { param($t) ([string]$t).Replace('|', '\|') }
+    $t = [System.Text.StringBuilder]::new()
+    [void]$t.AppendLine().AppendLine(('## Purge {0}, {1}' -f $S.LogPurges, (Get-Date).ToString('HH:mm:ss', $S.Inv))).AppendLine()
+    [void]$t.AppendLine('Age filter: ' + $Filter).AppendLine()
+    [void]$t.AppendLine('| Line | Age rule | Purged | Size | Empty folders | Skipped |')
+    [void]$t.AppendLine('| --- | --- | --- | ---: | ---: | ---: |')
+    foreach ($part in $Parts) {
+        $r = $part.Report
+        [void]$t.AppendLine(('| {0} | {1} | {2} | {3} | {4} | {5} |' -f (& $cell (Get-NcLineName $part.Node)), $part.Age,
+                (Format-NcMany $r.Files 'file'), (Format-NcSize $r.Size), (Format-NcCount $r.Dirs), (Format-NcCount $r.Skipped)))
+    }
+    [void]$t.AppendLine()
+    [void]$t.AppendLine(('Total: purged {0} in {1}, {2}; skipped {3} ({4}).' -f (Format-NcSize $Total.Size), (Format-NcMany $Total.Files 'file'),
+            (Format-NcMany $Total.Dirs 'empty folder'), (Format-NcMany $Total.Skipped 'file'), (Format-NcSize $Total.SkippedSize)))
+    if ($Total.Guarded -gt 0) { [void]$t.AppendLine(('{0} with database files left alone.' -f (Format-NcMany $Total.Guarded 'folder'))) }
+    if ($Stopped) { [void]$t.AppendLine('Stopped early with Esc.') }
+    [void]$t.AppendLine().AppendLine(('### Skipped ({0})' -f (Format-NcCount $Total.SkipList.Count))).AppendLine()
+    if ($Total.SkipList.Count -eq 0) { [void]$t.AppendLine('Nothing was skipped.') }
+    else {
+        [void]$t.AppendLine('```text')
+        foreach ($line in $Total.SkipList) { [void]$t.AppendLine([string]$line) }
+        [void]$t.AppendLine('```')
+        if ($Total.Skipped -gt $Total.SkipList.Count) { [void]$t.AppendLine(('The first {0} are listed.' -f (Format-NcCount $Total.SkipList.Count))) }
+    }
+    $count = 0
+    foreach ($part in $Parts) { $count += $part.Report.PurgedList.Count }
+    [void]$t.AppendLine().AppendLine(('### Purged files ({0})' -f (Format-NcCount $count))).AppendLine()
+    if ($count -eq 0) { [void]$t.AppendLine('No file was purged.') }
+    else {
+        [void]$t.AppendLine('```text')
+        foreach ($part in $Parts) {
+            foreach ($f in $part.Report.PurgedList) { [void]$t.AppendLine((Get-NcFit (Format-NcSize $f[0]) 10 -Right) + '  ' + [string]$f[1]) }
+        }
+        [void]$t.AppendLine('```')
+    }
+    try {
+        [System.IO.File]::AppendAllText($S.LogFile, $t.ToString(), [System.Text.UTF8Encoding]::new($false))
+        return $null
+    } catch {
+        $S.NoPurge = 'the log cannot be written (' + $_.Exception.Message + ')'
+        return 'the purge happened, but the log could not be written: ' + $_.Exception.Message
+    }
+}
+
+function Close-NcLog {
+    if (-not $S.LogFile) { return }
+    $t = [System.Text.StringBuilder]::new().AppendLine()
+    if ($S.LogPurges -eq 0) { [void]$t.AppendLine('Nothing was purged.') }
+    [void]$t.AppendLine('Ended: ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', $S.Inv))
+    try { [System.IO.File]::AppendAllText($S.LogFile, $t.ToString(), [System.Text.UTF8Encoding]::new($false)) } catch { }
 }
 
 function Reset-NcTree {
@@ -1551,6 +1740,7 @@ function Start-NcScreen {
         [void](Test-NcResize)
         Write-NcFrame @((Format-NcLine @(' nclean', 'Sys', ('   looking around' + $G.Ell), 'Hint') ''))
         try { Initialize-NcNative } catch { $S.NoPurge = $_.Exception.Message }
+        Open-NcLog
         Build-NcTree
         $dirty = $true
         $wasBusy = $true
@@ -1571,12 +1761,14 @@ function Start-NcScreen {
     catch { $problem = $_ }
     finally {
         if ($S.Ctl) { $S.Ctl.Cancel = $true }
+        Close-NcLog
         [Console]::Out.Write($G.Esc + '[0m' + $G.Esc + '[?7h' + $G.Esc + '[?25h' + $G.Esc + '[?1049l')
         [Console]::TreatControlCAsInput = $before.CtrlC
         [Console]::OutputEncoding = $before.Encoding
         $Host.UI.RawUI.WindowTitle = $before.Title
         foreach ($j in $S.Jobs) { Remove-Job -Job $j.Job -Force -ErrorAction SilentlyContinue }
     }
+    if ($S.LogFile) { Write-Host ('nclean log: ' + $S.LogFile) }
     if ($problem) {
         Write-Host ('nclean stopped: ' + $problem.Exception.Message)
         Write-Host $problem.ScriptStackTrace
